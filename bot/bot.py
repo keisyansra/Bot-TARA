@@ -47,6 +47,18 @@ from handlers.flow2_handler import (
     handle_flow2_category_city,
 )
 
+from handlers.flow3_handler import (
+    handle_flow3_menu,
+    handle_flow3_options,
+    handle_flow3_kabupaten,
+    handle_flow3_name_search,
+    handle_flow3_back_menu,
+    handle_flow3_pilih_kabupaten,
+    handle_flow3_pilih_status,
+    handle_flow3_paginasi_kecamatan,
+    handle_flow3_kembali_status,
+)
+
 from services.external_api import reverse_location
 from services.db_service import get_nearby_odps_from_fastapi
 
@@ -107,6 +119,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif active_flow == "flow2":
         await handle_prospect_text_search(update, context)
+
+    elif active_flow == "flow3":
+        search_mode = context.user_data.get("flow3_search_mode")
+
+        if search_mode == "name":
+            await handle_flow3_name_search(update, context)
+
+        else:
+            await update.message.reply_text(
+                "Silakan pilih metode pencarian DATA DESA terlebih dahulu."
+            )
 
     else:
         await update.message.reply_text(
@@ -250,6 +273,66 @@ def main():
         CallbackQueryHandler(
             handle_reset_visited,
             pattern=r"^flow2_reset_visited$"
+        )
+    )
+
+    # =========================
+    # FLOW 3 - DATA DESA
+    # =========================
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_menu,
+            pattern=r"^menu_flow3$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_options,
+            pattern=r"^flow3_by_name$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_kabupaten,
+            pattern=r"^flow3_by_region$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_back_menu,
+            pattern=r"^flow3_back_menu$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_pilih_kabupaten,
+            pattern=r"^flow3_kab_"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_pilih_status,
+            pattern=r"^flow3_status_(BELUM|SUDAH)$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_paginasi_kecamatan,
+            pattern=r"^flow3_kec_page_"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_kembali_status,
+            pattern=r"^flow3_back_status$"
         )
     )
 

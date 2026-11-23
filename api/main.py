@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from fastapi.responses import FileResponse
 
-from api.routers import prospects, odp, admin
+from api.routers import prospects, odp, admin, desa
 
 app = FastAPI(
     title="Bot TARA Backend", 
@@ -21,6 +21,7 @@ app = FastAPI(
 app.include_router(prospects.router, prefix="/api/prospects", tags=["prospects"])
 app.include_router(odp.router, prefix="/api/odp", tags=["odp"])
 app.include_router(admin.router, prefix="/api/admin", tags=["admin"])
+app.include_router(desa.router, prefix="/api/desa", tags=["desa"])
 
 
 @app.get("/")

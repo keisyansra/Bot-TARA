@@ -7,7 +7,9 @@ import os
 import io
 import shutil
 import uuid
+import hmac
 import pandas as pd
+from fastapi import Depends, Header
 from telegram import Bot
 from pathlib import Path
 from typing import Optional
@@ -36,6 +38,15 @@ from etl.bronze.load_cbase import load_cbase_file
 from etl.run_pipeline import main as run_pipeline
 
 router = APIRouter()
+class PSDesaVerificationRequest(BaseModel):
+    verified_desa_id: int
+    verified_by: str
+    review_note: Optional[str] = None
+
+class PSDesaCancellationRequest(BaseModel):
+    cancelled_by: str
+    reason: str
+
 engine = get_engine()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -3034,3 +3045,331 @@ def get_activity_summary():
                 f"riwayat aktivitas: {str(exc)}"
             ),
         )
+
+
+# ==========================================================
+# PS DESA VERIFICATION
+# ==========================================================
+
+@router.get("/ps-desa/reviews")
+def get_ps_desa_reviews():
+    """Mengambil data PS DESA yang membutuhkan verifikasi."""
+
+    query = text("""
+        SELECT
+            ps_desa_id,
+            customer_name,
+            customer_address,
+            match_status,
+            matched_desa_id,
+            match_source,
+            match_score,
+            verification_status,
+            verified_desa_id,
+            verified_by,
+            verified_at,
+            review_note
+        FROM silver.ps_desa_match
+        WHERE match_status IN ('PERLU_REVIEW', 'AMBIGU')
+          AND verification_status IS DISTINCT FROM 'VERIFIED'
+        ORDER BY ps_desa_id ASC
+    """)
+
+    with engine.connect() as conn:
+        result = conn.execute(query)
+        rows = [dict(row) for row in result.mappings().all()]
+
+    return {
+        "total": len(rows),
+        "data": rows
+    }
+
+
+@router.get("/ps-desa/desa-search")
+def search_desa(q: str):
+    """Mencari desa berdasarkan nama, kecamatan, atau kabupaten."""
+
+    keyword = q.strip()
+
+    if len(keyword) < 2:
+        return {"total": 0, "data": []}
+
+    query = text("""
+        SELECT
+            id,
+            desa_kelurahan,
+            kecamatan,
+            kabupaten_kota
+        FROM bronze.desa_raw
+        WHERE
+            desa_kelurahan ILIKE :keyword
+            OR kecamatan ILIKE :keyword
+            OR kabupaten_kota ILIKE :keyword
+        ORDER BY
+            kabupaten_kota,
+            kecamatan,
+            desa_kelurahan
+        LIMIT 30
+    """)
+
+    with engine.connect() as conn:
+        result = conn.execute(
+            query,
+            {"keyword": f"%{keyword}%"}
+        )
+
+        rows = [dict(row) for row in result.mappings().all()]
+
+    return {
+        "total": len(rows),
+        "data": rows
+    }
+
+
+@router.post("/ps-desa/{ps_desa_id}/verify")
+def verify_ps_desa(
+    ps_desa_id: int,
+    payload: PSDesaVerificationRequest
+):
+    """Menyimpan hasil verifikasi admin sekaligus audit log."""
+
+    verified_by = payload.verified_by.strip()
+
+    if not verified_by:
+        raise HTTPException(
+            status_code=400,
+            detail="Identitas admin tidak boleh kosong."
+        )
+
+    with engine.begin() as conn:
+        desa = conn.execute(
+            text("""
+                SELECT id
+                FROM bronze.desa_raw
+                WHERE id = :desa_id
+            """),
+            {"desa_id": payload.verified_desa_id}
+        ).first()
+
+        if not desa:
+            raise HTTPException(
+                status_code=404,
+                detail="Desa yang dipilih tidak ditemukan."
+            )
+
+        ps_data = conn.execute(
+            text("""
+                SELECT
+                    ps_desa_id,
+                    match_status,
+                    verification_status
+                FROM silver.ps_desa_match
+                WHERE ps_desa_id = :ps_desa_id
+                FOR UPDATE
+            """),
+            {"ps_desa_id": ps_desa_id}
+        ).mappings().first()
+
+        if not ps_data:
+            raise HTTPException(
+                status_code=404,
+                detail="Data PS DESA tidak ditemukan."
+            )
+
+        if ps_data["match_status"] not in ("PERLU_REVIEW", "AMBIGU"):
+            raise HTTPException(
+                status_code=400,
+                detail="Data ini tidak termasuk kategori yang perlu verifikasi."
+            )
+
+        conn.execute(
+            text("""
+                UPDATE silver.ps_desa_match
+                SET
+                    verified_desa_id = :desa_id,
+                    verification_status = 'VERIFIED',
+                    verified_by = :verified_by,
+                    verified_at = NOW(),
+                    review_note = :review_note
+                WHERE ps_desa_id = :ps_desa_id
+            """),
+            {
+                "desa_id": payload.verified_desa_id,
+                "verified_by": verified_by,
+                "review_note": payload.review_note,
+                "ps_desa_id": ps_desa_id
+            }
+        )
+
+        # Audit dicatat dalam transaksi yang sama dengan UPDATE Silver.
+        conn.execute(
+            text("""
+                INSERT INTO silver.ps_desa_verification_audit (
+                    ps_desa_id,
+                    action,
+                    desa_id,
+                    acted_by,
+                    note
+                )
+                VALUES (
+                    :ps_desa_id,
+                    'VERIFIED',
+                    :desa_id,
+                    :acted_by,
+                    :note
+                )
+            """),
+            {
+                "ps_desa_id": ps_desa_id,
+                "desa_id": payload.verified_desa_id,
+                "acted_by": verified_by,
+                "note": payload.review_note,
+            }
+        )
+
+    return {
+        "success": True,
+        "message": "Verifikasi PS DESA berhasil disimpan.",
+        "ps_desa_id": ps_desa_id,
+        "verified_desa_id": payload.verified_desa_id,
+        "verified_by": verified_by
+    }
+
+
+@router.get("/ps-desa/verified")
+def get_verified_ps_desa():
+    """Mengambil daftar PS DESA yang sudah diverifikasi admin."""
+
+    query = text("""
+        SELECT
+            ps.ps_desa_id,
+            ps.customer_name,
+            ps.customer_address,
+            ps.verified_desa_id,
+            desa.desa_kelurahan,
+            desa.kecamatan,
+            desa.kabupaten_kota,
+            ps.verified_by,
+            ps.verified_at,
+            ps.review_note
+        FROM silver.ps_desa_match AS ps
+        LEFT JOIN bronze.desa_raw AS desa
+            ON desa.id = ps.verified_desa_id
+        WHERE ps.verification_status = 'VERIFIED'
+          AND ps.match_status IN ('PERLU_REVIEW', 'AMBIGU')
+        ORDER BY ps.verified_at DESC NULLS LAST, ps.ps_desa_id ASC
+    """)
+
+    with engine.connect() as conn:
+        rows = [
+            dict(row)
+            for row in conn.execute(query).mappings().all()
+        ]
+
+    return {
+        "total": len(rows),
+        "data": rows
+    }
+
+
+@router.post("/ps-desa/{ps_desa_id}/cancel")
+def cancel_ps_desa_verification(
+    ps_desa_id: int,
+    payload: PSDesaCancellationRequest
+):
+    """Membatalkan verifikasi aktif tanpa menghapus audit history."""
+
+    cancelled_by = payload.cancelled_by.strip()
+    reason = payload.reason.strip()
+
+    if not cancelled_by:
+        raise HTTPException(
+            status_code=400,
+            detail="Identitas admin tidak boleh kosong."
+        )
+
+    if not reason:
+        raise HTTPException(
+            status_code=400,
+            detail="Alasan pembatalan wajib diisi."
+        )
+
+    with engine.begin() as conn:
+        ps_data = conn.execute(
+            text("""
+                SELECT
+                    ps_desa_id,
+                    match_status,
+                    verification_status,
+                    verified_desa_id
+                FROM silver.ps_desa_match
+                WHERE ps_desa_id = :ps_desa_id
+                FOR UPDATE
+            """),
+            {"ps_desa_id": ps_desa_id}
+        ).mappings().first()
+
+        if not ps_data:
+            raise HTTPException(
+                status_code=404,
+                detail="Data PS DESA tidak ditemukan."
+            )
+
+        if ps_data["match_status"] not in ("PERLU_REVIEW", "AMBIGU"):
+            raise HTTPException(
+                status_code=400,
+                detail="Pembatalan hanya berlaku untuk data PERLU_REVIEW atau AMBIGU."
+            )
+
+        if ps_data["verification_status"] != "VERIFIED":
+            raise HTTPException(
+                status_code=400,
+                detail="Data ini belum memiliki verifikasi aktif."
+            )
+
+        # Simpan histori pembatalan sebelum mengosongkan kolom verifikasi.
+        conn.execute(
+            text("""
+                INSERT INTO silver.ps_desa_verification_audit (
+                    ps_desa_id,
+                    action,
+                    desa_id,
+                    acted_by,
+                    note
+                )
+                VALUES (
+                    :ps_desa_id,
+                    'CANCELLED',
+                    :desa_id,
+                    :acted_by,
+                    :note
+                )
+            """),
+            {
+                "ps_desa_id": ps_desa_id,
+                "desa_id": ps_data["verified_desa_id"],
+                "acted_by": cancelled_by,
+                "note": reason,
+            }
+        )
+
+        conn.execute(
+            text("""
+                UPDATE silver.ps_desa_match
+                SET
+                    verification_status = 'PENDING',
+                    verified_desa_id = NULL,
+                    verified_by = NULL,
+                    verified_at = NULL,
+                    review_note = NULL
+                WHERE ps_desa_id = :ps_desa_id
+            """),
+            {"ps_desa_id": ps_desa_id}
+        )
+
+    return {
+        "success": True,
+        "message": "Verifikasi PS DESA berhasil dibatalkan.",
+        "ps_desa_id": ps_desa_id,
+        "cancelled_by": cancelled_by
+    }

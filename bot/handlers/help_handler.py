@@ -40,11 +40,12 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<code>/deluser</code>\n"
         "Khusus Admin — menghapus akses user yang sudah terdaftar.\n\n"
         "Butuh bantuan lebih lanjut atau mengalami kendala teknis?\n"
-        "Hubungi PIC Admin: @nadaalmira"
+        "Hubungi PIC Admin: @keisyansra atau @nadaalmira"
     )
 
     keyboard = [
         [InlineKeyboardButton("💬 Hubungi PIC Admin", url="https://t.me/nadaalmira")],
+        [InlineKeyboardButton("💬 Hubungi PIC Admin", url="https://t.me/keisyansra")],
         [InlineKeyboardButton("🏠 Menu Utama", callback_data="menu_back_main")]
     ]
 
