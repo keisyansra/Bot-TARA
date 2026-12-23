@@ -50,13 +50,19 @@ from handlers.flow2_handler import (
 from handlers.flow3_handler import (
     handle_flow3_menu,
     handle_flow3_options,
-    handle_flow3_kabupaten,
+    handle_flow3_location_search,
     handle_flow3_name_search,
     handle_flow3_back_menu,
-    handle_flow3_pilih_kabupaten,
-    handle_flow3_pilih_status,
-    handle_flow3_paginasi_kecamatan,
-    handle_flow3_kembali_status,
+    handle_flow3_pagination,
+)
+
+from handlers.flow4_handler import (
+    handle_flow4_menu,
+    handle_flow4_options,
+    handle_flow4_notaris_search,
+    handle_flow4_customer_search,
+    handle_flow4_back_menu,
+    handle_flow4_pagination,
 )
 
 from services.external_api import reverse_location
@@ -123,12 +129,29 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif active_flow == "flow3":
         search_mode = context.user_data.get("flow3_search_mode")
 
-        if search_mode == "name":
+        if search_mode == "location":
+            await handle_flow3_location_search(update, context)
+
+        elif search_mode == "name":
             await handle_flow3_name_search(update, context)
 
         else:
             await update.message.reply_text(
-                "Silakan pilih metode pencarian DATA DESA terlebih dahulu."
+                "Silahkan pilih metode pencarian DATA DESA terlebih dahulu."
+            )
+
+    elif active_flow == "flow4":
+        search_mode = context.user_data.get("flow4_search_mode")
+
+        if search_mode == "notaris":
+            await handle_flow4_notaris_search(update, context)
+
+        elif search_mode == "customer":
+            await handle_flow4_customer_search(update, context)
+
+        else:
+            await update.message.reply_text(
+                "Silakan pilih metode pencarian DATA NOTARIS terlebih dahulu."
             )
 
     else:
@@ -290,14 +313,7 @@ def main():
     app.add_handler(
         CallbackQueryHandler(
             handle_flow3_options,
-            pattern=r"^flow3_by_name$"
-        )
-    )
-
-    app.add_handler(
-        CallbackQueryHandler(
-            handle_flow3_kabupaten,
-            pattern=r"^flow3_by_region$"
+            pattern=r"^flow3_(by_location|by_name)$"
         )
     )
 
@@ -310,29 +326,40 @@ def main():
 
     app.add_handler(
         CallbackQueryHandler(
-            handle_flow3_pilih_kabupaten,
-            pattern=r"^flow3_kab_"
+            handle_flow3_pagination,
+            pattern=r"^flow3_(loc|name)_page_\d+$"
+        )
+    )
+
+    # =========================
+    # FLOW 4 - DATA NOTARIS
+    # =========================
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow4_menu,
+            pattern=r"^menu_flow4$"
         )
     )
 
     app.add_handler(
         CallbackQueryHandler(
-            handle_flow3_pilih_status,
-            pattern=r"^flow3_status_(BELUM|SUDAH)$"
+            handle_flow4_options,
+            pattern=r"^flow4_(by_notaris|by_customer)$"
         )
     )
 
     app.add_handler(
         CallbackQueryHandler(
-            handle_flow3_paginasi_kecamatan,
-            pattern=r"^flow3_kec_page_"
+            handle_flow4_back_menu,
+            pattern=r"^flow4_back_menu$"
         )
     )
 
     app.add_handler(
         CallbackQueryHandler(
-            handle_flow3_kembali_status,
-            pattern=r"^flow3_back_status$"
+            handle_flow4_pagination,
+            pattern=r"^flow4_(notaris|cust)_page_\d+$"
         )
     )
 

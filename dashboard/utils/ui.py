@@ -148,9 +148,14 @@ NAV_SECTIONS = [
             ),
             (
                 "Verifikasi PS DESA",
-                "pages/6_Verifikasi_PS_DESA.py",
+                "pages/6_Verifikasi_PS_Desa.py",
                 "📝",
             ),
+            (
+                "Verifikasi PS Notaris",
+                "pages/7_Verifikasi_PS_Notaris.py",
+                "⚖️",
+            )
 
         ],
 

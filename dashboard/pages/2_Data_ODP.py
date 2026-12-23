@@ -1867,20 +1867,19 @@ def render_upload_view():
     with bcol2:
 
 
-
         if st.button(
 
             "🔎 Periksa File",
 
             use_container_width=True,
 
-            disabled=(
+            # disabled=(
 
-                upload_file
+            #     upload_file
 
-                is None
+            #     is None
 
-            ),
+            # ),
 
         ):
 

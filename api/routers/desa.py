@@ -1,338 +1,198 @@
-
-from fastapi import APIRouter, HTTPException
-from sqlalchemy import text
-from rapidfuzz import process, fuzz
-
-from etl.common.db import get_engine
+from fastapi import APIRouter, Query
+import psycopg2
+from psycopg2.extras import RealDictCursor
+import os
 
 router = APIRouter()
-engine = get_engine()
 
 
-# ============================================================
-# 1. DAFTAR KABUPATEN / KOTA
-# ============================================================
-
-@router.get("/kabupaten")
-def get_kabupaten():
-
-    query = text("""
-        SELECT DISTINCT kabupaten_kota
-        FROM bronze.desa_raw
-        WHERE kabupaten_kota IS NOT NULL
-        ORDER BY kabupaten_kota
-    """)
-
-    try:
-        with engine.connect() as conn:
-            rows = conn.execute(query).mappings().all()
-
-        return {
-            "status": "success",
-            "total": len(rows),
-            "data": [dict(row) for row in rows]
-        }
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Gagal mengambil data kabupaten: {str(exc)}"
-        )
+def get_conn():
+    return psycopg2.connect(os.getenv("DATABASE_URL"))
 
 
-# ============================================================
-# 2. RINGKASAN STATUS BERLANGGANAN
-# ============================================================
-
-@router.get("/summary")
-def get_desa_summary(kabupaten_kota: str):
-
-    query = text("""
-        SELECT
-            COUNT(*) FILTER (
-                WHERE UPPER(TRIM(status_berlangganan))
-                    = 'BELUM BERLANGGANAN'
-            ) AS belum_berlangganan,
-
-            COUNT(*) FILTER (
-                WHERE UPPER(TRIM(status_berlangganan))
-                    = 'SUDAH BERLANGGANAN'
-            ) AS sudah_berlangganan,
-
-            COUNT(*) AS total_desa
-
-        FROM bronze.desa_raw
-        WHERE kabupaten_kota = :kabupaten_kota
-    """)
-
-    try:
-        with engine.connect() as conn:
-            row = conn.execute(
-                query,
-                {"kabupaten_kota": kabupaten_kota}
-            ).mappings().first()
-
-        if row is None or row["total_desa"] == 0:
-            raise HTTPException(
-                status_code=404,
-                detail="Data kabupaten/kota tidak ditemukan."
-            )
-
-        return {
-            "status": "success",
-            "kabupaten_kota": kabupaten_kota,
-            "data": dict(row)
-        }
-
-    except HTTPException:
-        raise
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Gagal mengambil ringkasan desa: {str(exc)}"
-        )
-
-
-# ============================================================
-# 3. DAFTAR KECAMATAN
-# ============================================================
-
-@router.get("/kecamatan")
-def get_kecamatan(
-    kabupaten_kota: str,
-    status_berlangganan: str
-):
-
-    query = text("""
-        SELECT DISTINCT kecamatan
-        FROM bronze.desa_raw
-        WHERE
-            kabupaten_kota = :kabupaten_kota
-            AND status_berlangganan = :status_berlangganan
-            AND kecamatan IS NOT NULL
-        ORDER BY kecamatan
-    """)
-
-    try:
-        with engine.connect() as conn:
-            rows = conn.execute(
-                query,
-                {
-                    "kabupaten_kota": kabupaten_kota,
-                    "status_berlangganan": status_berlangganan
-                }
-            ).mappings().all()
-
-        return {
-            "status": "success",
-            "total": len(rows),
-            "data": [dict(row) for row in rows]
-        }
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Gagal mengambil data kecamatan: {str(exc)}"
-        )
-
-
-# 4. DAFTAR DESA BERDASARKAN STATUS DAN KECAMATAN
-@router.get("/list")
-def get_desa_list(
-    kabupaten_kota: str,
-    status: str,
-    kecamatan: str = None,
-    page: int = 1,
-    limit: int = 5
-):
-    # Validasi status
-    status = status.strip().upper()
-
-    if status not in ["BELUM BERLANGGANAN", "SUDAH BERLANGGANAN"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Status harus BELUM BERLANGGANAN atau SUDAH BERLANGGANAN."
-        )
-
-    # Validasi pagination
-    if page < 1 or limit < 1:
-        raise HTTPException(
-            status_code=400,
-            detail="Page dan limit harus lebih besar dari 0."
-        )
-
-    # Query dasar
-    query = """
-        SELECT
-            desa_kelurahan,
-            kecamatan,
-            kabupaten_kota,
-            status_berlangganan
-        FROM bronze.desa_raw
-        WHERE
-            kabupaten_kota = :kabupaten_kota
-            AND UPPER(TRIM(status_berlangganan)) = :status
+def _jalankan_location_search(kata_kunci: str) -> dict:
     """
-
-    params = {
-        "kabupaten_kota": kabupaten_kota,
-        "status": status
-    }
-
-    # Filter kecamatan jika dipilih
-    if kecamatan and kecamatan.strip().upper() != "SEMUA KECAMATAN":
-        query += " AND kecamatan = :kecamatan"
-        params["kecamatan"] = kecamatan
-
-    # Hitung total data
-    count_query = text(f"""
-        SELECT COUNT(*)
-        FROM ({query}) AS filtered_desa
-    """)
-
-    # Ambil data sesuai halaman
-    offset = (page - 1) * limit
-
-    data_query = text(f"""
-        {query}
-        ORDER BY kecamatan, desa_kelurahan
-        LIMIT :limit OFFSET :offset
-    """)
-
-    params["limit"] = limit
-    params["offset"] = offset
-
+    Pencarian Berdasarkan Lokasi (Desa/Kelurahan):
+    1. Master desa dari bronze.desa_raw (semua wilayah dengan nama sama ditampilkan terpisah).
+    2. Pelanggan mapping final dari gold.ps_desa_final (relasi desa_id) + pelanggan eksisting
+       dari bronze.desa_raw jika master desa sudah SUDAH BERLANGGANAN.
+    3. Pelanggan kandidat pending dari silver.ps_desa_match (relasi presisi via candidate_desa_ids).
+    """
+    keyword = f"%{kata_kunci.strip()}%"
+    conn = get_conn()
     try:
-        with engine.connect() as conn:
-            total = conn.execute(
-                count_query,
-                {
-                    "kabupaten_kota": params["kabupaten_kota"],
-                    "status": params["status"],
-                    **(
-                        {"kecamatan": params["kecamatan"]}
-                        if "kecamatan" in params else {}
-                    )
-                }
-            ).scalar()
-
-            rows = conn.execute(
-                data_query,
-                params
-            ).mappings().all()
-
-        return {
-            "status": "success",
-            "kabupaten_kota": kabupaten_kota,
-            "status_berlangganan": status,
-            "kecamatan": kecamatan or "SEMUA KECAMATAN",
-            "pagination": {
-                "page": page,
-                "limit": limit,
-                "total_data": total,
-                "total_pages": (total + limit - 1) // limit
-            },
-            "data": [dict(row) for row in rows]
-        }
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Gagal mengambil daftar desa: {str(exc)}"
-        )
-
-
-# ============================================================
-# 5. PENCARIAN DESA BERDASARKAN NAMA + FUZZY MATCHING
-# ============================================================
-
-@router.get("/search")
-def search_desa(nama: str):
-
-    # Normalisasi input pengguna
-    nama = " ".join(nama.strip().split())
-
-    if not nama:
-        raise HTTPException(
-            status_code=400,
-            detail="Nama desa tidak boleh kosong."
-        )
-
-    try:
-        with engine.connect() as conn:
-
-            # 1. Cari nama desa yang sama tanpa membedakan
-            # huruf besar dan kecil
-            exact_query = text("""
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            # 1. Master data desa dari Bronze
+            cur.execute("""
                 SELECT
+                    id,
                     desa_kelurahan,
                     kecamatan,
                     kabupaten_kota,
-                    status_berlangganan
+                    alamat,
+                    status_berlangganan,
+                    nama_pelanggan
                 FROM bronze.desa_raw
-                WHERE LOWER(TRIM(desa_kelurahan))
-                    = LOWER(:nama)
-                ORDER BY kabupaten_kota, kecamatan
-            """)
+                WHERE desa_kelurahan ILIKE %s
+                ORDER BY desa_kelurahan ASC, kabupaten_kota ASC, kecamatan ASC
+                LIMIT 20
+            """, (keyword,))
+            desa_list = cur.fetchall()
 
-            exact_rows = conn.execute(
-                exact_query,
-                {"nama": nama}
-            ).mappings().all()
+            results = []
+            for d in desa_list:
+                desa_id = int(d["id"])
+                nama_desa = d["desa_kelurahan"]
+                status_master = (d["status_berlangganan"] or "").strip().upper()
+                pelanggan_master = (d["nama_pelanggan"] or "").strip()
 
-            # Jika ditemukan, langsung kembalikan hasil
-            if exact_rows:
-                return {
-                    "status": "success",
-                    "match_type": "exact",
-                    "query": nama,
-                    "total": len(exact_rows),
-                    "data": [dict(row) for row in exact_rows],
-                    "suggestions": []
-                }
+                # 2. Pelanggan dengan mapping final dari Gold
+                cur.execute("""
+                    SELECT DISTINCT
+                        customer_name,
+                        customer_address,
+                        mapping_source
+                    FROM gold.ps_desa_final
+                    WHERE desa_id = %s
+                    ORDER BY customer_name ASC
+                """, (desa_id,))
+                gold_rows = cur.fetchall()
 
-            # 2. Jika tidak ditemukan, ambil daftar
-            # nama desa unik untuk pencarian typo
-            names_query = text("""
-                SELECT DISTINCT desa_kelurahan
-                FROM bronze.desa_raw
-                WHERE desa_kelurahan IS NOT NULL
-            """)
+                final_customers = []
+                seen_names = set()
 
-            names = conn.execute(
-                names_query
-            ).scalars().all()
+                for r in gold_rows:
+                    cname = (r["customer_name"] or "-").strip()
+                    seen_names.add(cname.upper())
+                    final_customers.append({
+                        "customer_name": cname,
+                        "customer_address": r["customer_address"] or "-",
+                        "status_berlangganan": "SUDAH BERLANGGANAN",
+                        "mapping_source": r["mapping_source"] or "FINAL",
+                    })
 
-        # 3. Cari nama desa yang paling mirip
-        suggestions = process.extract(
-            nama,
-            names,
-            scorer=fuzz.WRatio,
-            limit=5,
-            score_cutoff=70
-        )
+                # Jika di master DATA DESA statusnya memang SUDAH BERLANGGANAN,
+                # tampilkan juga nama/nomor pelanggan eksisting dari kolom nama_pelanggan
+                if status_master == "SUDAH BERLANGGANAN":
+                    if pelanggan_master and pelanggan_master.upper() not in seen_names:
+                        final_customers.append({
+                            "customer_name": pelanggan_master,
+                            "customer_address": d["alamat"] or "-",
+                            "status_berlangganan": "SUDAH BERLANGGANAN",
+                            "mapping_source": "MASTER_DATA_DESA",
+                        })
+                    elif not final_customers:
+                        final_customers.append({
+                            "customer_name": f"Kantor Desa/Kel. {nama_desa}",
+                            "customer_address": d["alamat"] or "-",
+                            "status_berlangganan": "SUDAH BERLANGGANAN",
+                            "mapping_source": "MASTER_DATA_DESA",
+                        })
 
-        suggestion_list = [
-            {
-                "nama_desa": result[0],
-                "similarity": round(result[1], 2)
+                # 3. Pelanggan kandidat yang masih menunggu verifikasi admin di Silver
+                cur.execute("""
+                    SELECT DISTINCT
+                        ps_desa_id,
+                        customer_name,
+                        customer_address,
+                        match_status,
+                        candidate_desa_ids
+                    FROM silver.ps_desa_match
+                    WHERE match_status IN ('AMBIGU', 'PERLU_REVIEW')
+                      AND COALESCE(verification_status, 'PENDING') = 'PENDING'
+                      AND (
+                          candidate_desa_ids @> %s::jsonb
+                          OR nama_matched_desa_id = %s
+                          OR alamat_matched_desa_id = %s
+                      )
+                    ORDER BY customer_name ASC
+                """, (f"[{desa_id}]", desa_id, desa_id))
+                silver_rows = cur.fetchall()
+                pending_customers = [
+                    {
+                        "customer_name": r["customer_name"] or "-",
+                        "customer_address": r["customer_address"] or "-",
+                        "status_berlangganan": "BELUM BERLANGGANAN",
+                        "match_status": r["match_status"],
+                        "total_candidates": len(r["candidate_desa_ids"] or []),
+                    }
+                    for r in silver_rows
+                ]
+
+                # Status efektif desa: SUDAH BERLANGGANAN jika master sudah berlangganan
+                # atau sudah punya pelanggan ter-mapping final di Gold
+                is_subscribed = (status_master == "SUDAH BERLANGGANAN") or (len(final_customers) > 0)
+                status_efektif = "SUDAH BERLANGGANAN" if is_subscribed else "BELUM BERLANGGANAN"
+
+                results.append({
+                    "desa_id": desa_id,
+                    "nama_desa": nama_desa,
+                    "kecamatan": d["kecamatan"] or "-",
+                    "kab_kota": d["kabupaten_kota"] or "-",
+                    "status_berlangganan_sumber": status_efektif,
+                    "final_customers": final_customers,
+                    "pending_customers": pending_customers,
+                    "needs_admin_verification": len(pending_customers) > 0,
+                    "pending_count": len(pending_customers),
+                })
+
+            return {"count": len(results), "results": results}
+    finally:
+        conn.close()
+
+
+def _jalankan_customer_search(kata_kunci: str) -> dict:
+    """
+    Pencarian Berdasarkan Nama/Alamat Pelanggan:
+    HANYA membaca dari bronze.ps_desa_raw (customer_name & customer_address).
+    Tidak menyentuh tabel Silver maupun Gold.
+    """
+    keyword = f"%{kata_kunci.strip()}%"
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("""
+                SELECT DISTINCT
+                    customer_name,
+                    customer_address
+                FROM bronze.ps_desa_raw
+                WHERE customer_name ILIKE %s
+                   OR customer_address ILIKE %s
+                ORDER BY customer_name ASC
+                LIMIT 25
+            """, (keyword, keyword))
+            rows = cur.fetchall()
+
+            return {
+                "count": len(rows),
+                "results": [
+                    {
+                        "customer_name": r["customer_name"] or "-",
+                        "customer_address": r["customer_address"] or "-",
+                    }
+                    for r in rows
+                ],
             }
-            for result in suggestions
-        ]
+    finally:
+        conn.close()
 
-        return {
-            "status": "success",
-            "match_type": "suggestion" if suggestion_list else "not_found",
-            "query": nama,
-            "total": 0,
-            "data": [],
-            "suggestions": suggestion_list
-        }
 
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Gagal mencari data desa: {str(exc)}"
-        )
+@router.get("/location-search")
+def location_search(nama: str = Query(..., min_length=1)):
+    return _jalankan_location_search(nama)
 
+
+@router.get("/customer-search")
+def customer_search(keyword: str = Query(..., min_length=1)):
+    return _jalankan_customer_search(keyword)
+
+
+# Alias kompatibilitas untuk pemanggil lama
+@router.get("/search-location")
+def search_by_location_alias(q: str = Query(..., min_length=1)):
+    return _jalankan_location_search(q)
+
+
+@router.get("/search-customer")
+def search_by_customer_alias(q: str = Query(..., min_length=1)):
+    return _jalankan_customer_search(q)

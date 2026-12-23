@@ -1,12 +1,13 @@
-
 """
 Membangun gold.ps_desa_final dari silver.ps_desa_match.
 
 Prioritas penentuan desa:
 1. Hasil verifikasi admin (VERIFIED).
-2. Hasil automatic matching (UNIK).
+2. Hasil automatic matching (UNIK) yang tidak ditolak admin.
 
-Data tanpa desa terpilih tidak dimasukkan ke Gold.
+Setiap data yang masuk ke Gold berstatus SUDAH BERLANGGANAN.
+Data yang masih AMBIGU, PERLU_REVIEW, REJECTED, atau tanpa desa valid
+tidak dimasukkan ke Gold.
 
 Usage:
     python -m etl.gold.build_ps_desa
@@ -22,8 +23,7 @@ STAGING_TABLE = "_stg_ps_desa_final"
 
 
 def buat_tabel_gold(engine):
-    """Membuat tabel Gold jika belum tersedia."""
-
+    """Membuat tabel Gold jika belum tersedia dan memastikan kolom status_berlangganan ada."""
     with engine.begin() as conn:
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS gold.ps_desa_final (
@@ -34,6 +34,7 @@ def buat_tabel_gold(engine):
                 desa_kelurahan TEXT,
                 kecamatan TEXT,
                 kabupaten_kota TEXT,
+                status_berlangganan TEXT DEFAULT 'SUDAH BERLANGGANAN',
                 mapping_source TEXT NOT NULL,
                 match_status TEXT,
                 verification_status TEXT,
@@ -46,77 +47,85 @@ def buat_tabel_gold(engine):
             );
         """))
 
+        conn.execute(text("""
+            ALTER TABLE gold.ps_desa_final
+            ADD COLUMN IF NOT EXISTS status_berlangganan TEXT DEFAULT 'SUDAH BERLANGGANAN';
+        """))
+
 
 def load_candidates(engine) -> pd.DataFrame:
-    """Mengambil PS DESA yang sudah memiliki desa terpilih."""
-
+    """
+    Mengambil PS DESA yang sudah memiliki desa terpilih final
+    dan memastikan relasi desa_id valid pada bronze.desa_raw.
+    """
     query = """
-        SELECT
-            p.ps_desa_id,
-            p.customer_name,
-            p.customer_address,
+        WITH kandidat_silver AS (
+            SELECT
+                p.ps_desa_id,
+                p.customer_name,
+                p.customer_address,
 
-            CASE
-                WHEN p.verification_status = 'VERIFIED'
-                    THEN p.verified_desa_id
-                WHEN p.match_status = 'UNIK'
-                    THEN p.matched_desa_id
-            END AS desa_id,
+                CASE
+                    WHEN p.verification_status = 'VERIFIED'
+                        THEN p.verified_desa_id
+                    WHEN p.match_status = 'UNIK'
+                         AND COALESCE(p.verification_status, 'NOT_REQUIRED') <> 'REJECTED'
+                        THEN p.matched_desa_id
+                END AS desa_id,
 
-            CASE
-                WHEN p.verification_status = 'VERIFIED'
-                    THEN 'ADMIN_VERIFIED'
-                WHEN p.match_status = 'UNIK'
-                    THEN 'AUTO_MATCH'
-            END AS mapping_source,
+                CASE
+                    WHEN p.verification_status = 'VERIFIED'
+                        THEN 'ADMIN_VERIFIED'
+                    WHEN p.match_status = 'UNIK'
+                         AND COALESCE(p.verification_status, 'NOT_REQUIRED') <> 'REJECTED'
+                        THEN 'AUTO_MATCH'
+                END AS mapping_source,
 
-            p.match_status,
-            p.verification_status
+                p.match_status,
+                p.verification_status
 
-        FROM silver.ps_desa_match p
-
-        WHERE (
-            (
-                p.verification_status = 'VERIFIED'
-                AND p.verified_desa_id IS NOT NULL
-            )
-            OR
-            (
-                p.match_status = 'UNIK'
-                AND p.matched_desa_id IS NOT NULL
+            FROM silver.ps_desa_match p
+            WHERE (
+                (
+                    p.verification_status = 'VERIFIED'
+                    AND p.verified_desa_id IS NOT NULL
+                )
+                OR
+                (
+                    p.match_status = 'UNIK'
+                    AND p.matched_desa_id IS NOT NULL
+                    AND COALESCE(p.verification_status, 'NOT_REQUIRED') <> 'REJECTED'
+                )
             )
         )
-    """
-
-    df = pd.read_sql(query, engine)
-
-    if df.empty:
-        return df
-
-    # Ambil detail wilayah dari referensi Bronze.
-    query_desa = """
         SELECT
-            id AS desa_id,
-            desa_kelurahan,
-            kecamatan,
-            kabupaten_kota
-        FROM bronze.desa_raw
+            k.ps_desa_id,
+            k.customer_name,
+            k.customer_address,
+            d.id AS desa_id,
+            d.desa_kelurahan,
+            d.kecamatan,
+            d.kabupaten_kota,
+            'SUDAH BERLANGGANAN' AS status_berlangganan,
+            k.mapping_source,
+            k.match_status,
+            k.verification_status
+        FROM kandidat_silver k
+        INNER JOIN bronze.desa_raw d
+            ON d.id = k.desa_id
+        ORDER BY k.ps_desa_id ASC
     """
 
-    df_desa = pd.read_sql(query_desa, engine)
-
-    df = df.merge(
-        df_desa,
-        on="desa_id",
-        how="left",
-        validate="many_to_one"
-    )
-
-    return df
+    return pd.read_sql(query, engine)
 
 
 def upsert_gold(df: pd.DataFrame, engine, batch_id: str):
-    """Menyimpan hasil ke Gold menggunakan staging dan upsert."""
+    """Menyimpan hasil ke Gold secara aman menggunakan staging dan upsert."""
+    if df.empty:
+        raise ValueError(
+            "Proses dibatalkan: tidak ada kandidat valid dari Silver untuk masuk ke Gold. "
+            "Data existing pada gold.ps_desa_final dipertahankan."
+        )
 
     df = df.copy()
     df["batch_id"] = batch_id
@@ -129,25 +138,23 @@ def upsert_gold(df: pd.DataFrame, engine, batch_id: str):
         "desa_kelurahan",
         "kecamatan",
         "kabupaten_kota",
+        "status_berlangganan",
         "mapping_source",
         "match_status",
         "verification_status",
-        "batch_id"
+        "batch_id",
     ]
 
     df = df[kolom]
 
-    # Staging tetap dibuat meskipun dataframe kosong.
-    # Ini memungkinkan Gold dibersihkan jika tidak ada kandidat.
-    df.to_sql(
-        STAGING_TABLE,
-        engine,
-        schema="gold",
-        if_exists="replace",
-        index=False
-    )
-
     with engine.begin() as conn:
+        df.to_sql(
+            STAGING_TABLE,
+            con=conn,
+            schema="gold",
+            if_exists="replace",
+            index=False,
+        )
 
         conn.execute(text("""
             INSERT INTO gold.ps_desa_final AS target (
@@ -158,6 +165,7 @@ def upsert_gold(df: pd.DataFrame, engine, batch_id: str):
                 desa_kelurahan,
                 kecamatan,
                 kabupaten_kota,
+                status_berlangganan,
                 mapping_source,
                 match_status,
                 verification_status,
@@ -172,6 +180,7 @@ def upsert_gold(df: pd.DataFrame, engine, batch_id: str):
                 desa_kelurahan,
                 kecamatan,
                 kabupaten_kota,
+                status_berlangganan,
                 mapping_source,
                 match_status,
                 verification_status,
@@ -187,6 +196,7 @@ def upsert_gold(df: pd.DataFrame, engine, batch_id: str):
                 desa_kelurahan = EXCLUDED.desa_kelurahan,
                 kecamatan = EXCLUDED.kecamatan,
                 kabupaten_kota = EXCLUDED.kabupaten_kota,
+                status_berlangganan = EXCLUDED.status_berlangganan,
                 mapping_source = EXCLUDED.mapping_source,
                 match_status = EXCLUDED.match_status,
                 verification_status = EXCLUDED.verification_status,
@@ -194,7 +204,7 @@ def upsert_gold(df: pd.DataFrame, engine, batch_id: str):
                 calculated_at = NOW();
         """))
 
-        # Hapus data yang sudah tidak memenuhi syarat masuk Gold.
+        # Hapus hanya data yang sudah tidak lagi memenuhi syarat mapping final
         conn.execute(text("""
             DELETE FROM gold.ps_desa_final
             WHERE ps_desa_id NOT IN (
@@ -210,9 +220,7 @@ def upsert_gold(df: pd.DataFrame, engine, batch_id: str):
 
 def print_stats(engine):
     """Menampilkan ringkasan data Gold."""
-
     with engine.connect() as conn:
-
         total = conn.execute(text("""
             SELECT COUNT(*)
             FROM gold.ps_desa_final
@@ -228,7 +236,7 @@ def print_stats(engine):
     stats = {r[0]: r[1] for r in rows}
 
     print("\nRingkasan Gold PS DESA:")
-    print(f"Total data: {total}")
+    print(f"Total data (SUDAH BERLANGGANAN): {total}")
     print(f"  - AUTO_MATCH: {stats.get('AUTO_MATCH', 0)}")
     print(f"  - ADMIN_VERIFIED: {stats.get('ADMIN_VERIFIED', 0)}")
 
@@ -242,7 +250,7 @@ def main():
     print("Mengambil data dari Silver...")
     df = load_candidates(engine)
 
-    print(f"Kandidat Gold ditemukan: {len(df)}")
+    print(f"Kandidat Gold valid ditemukan: {len(df)}")
 
     batch_id = f"gold-ps-desa-{uuid.uuid4().hex[:8]}"
 

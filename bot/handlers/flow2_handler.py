@@ -14,6 +14,77 @@ VALID_CITIES = [
     "MAGETAN", "PACITAN", "MALANG", "KEPANJEN"
 ]
 
+def _classify_odp_tier(nearest_odp: dict | None) -> dict:
+  """Memetakan jarak ODP & port menjadi 3 kategori demand prospek."""
+  odp = nearest_odp or {}
+  raw_dist = odp.get('distance_m') or odp.get('distance')
+  dist_val = float(raw_dist) if raw_dist is not None else None
+  port = int(odp.get('available_port') or 0)
+  has_odp = bool(odp.get('name')) and dist_val is not None
+
+  if has_odp and dist_val <= 250:
+    if port > 0:
+      return {
+          'short_badge': '🟢 Prospek Utama (≤250m)',
+          'full_badge': '🟢 <b>[PROSPEK UTAMA — SIAP PASANG]</b>',
+          'saran': (
+              'Masuk batas dropcore (≤250m) & port tersedia. Prioritas utama'
+              ' untuk ditawarkan.'
+          ),
+          'has_odp': True,
+          'dist': round(dist_val, 2),
+          'port': port,
+      }
+    return {
+        'short_badge': '🟡 Prospek Utama (Port Penuh)',
+        'full_badge': '🟡 <b>[PROSPEK UTAMA — PORT PENUH]</b>',
+        'saran': (
+            'Jarak ideal (≤250m), namun port ODP penuh. Cek ODP cadangan atau'
+            ' ajukan tambah port.'
+        ),
+        'has_odp': True,
+        'dist': round(dist_val, 2),
+        'port': port,
+    }
+
+  if has_odp and 250 < dist_val <= 500:
+    return {
+        'short_badge': '🟠 Prospek Potensial (250–500m)',
+        'full_badge': '🟠 <b>[PROSPEK POTENSIAL — PERLU SURVEY]</b>',
+        'saran': (
+            'Jarak 250–500m (di luar batas dropcore reguler). Disarankan survey'
+            ' jalur tiang & tarikan tambahan.'
+        ),
+        'has_odp': True,
+        'dist': round(dist_val, 2),
+        'port': port,
+    }
+
+  if has_odp and dist_val > 500:
+    return {
+        'short_badge': '🔴 Perlu Bangun Jaringan (>500m)',
+        'full_badge': '🔴 <b>[PERLU PEMBANGUNAN JARINGAN]</b>',
+        'saran': (
+            'Jarak >500m dari ODP eksisting. Disarankan pengajuan pembangunan'
+            ' ODP baru / expansion area.'
+        ),
+        'has_odp': True,
+        'dist': round(dist_val, 2),
+        'port': port,
+    }
+
+  return {
+      'short_badge': '🔴 Perlu Bangun Jaringan (Belum Terjangkau)',
+      'full_badge': '🔴 <b>[PERLU PEMBANGUNAN JARINGAN]</b>',
+      'saran': (
+          'Area belum ter-cover ODP dalam radius pencarian. Disarankan'
+          ' pengajuan pembangunan jaringan baru.'
+      ),
+      'has_odp': False,
+      'dist': '-',
+      'port': 0,
+  }
+
 # buat hapus messages
 async def clear_previous_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
     """Menghapus pesan bubble prospek sebelumnya agar chat tetap ringkas"""
@@ -91,17 +162,30 @@ async def send_prospect_page(context: ContextTypes.DEFAULT_TYPE, chat_id: int, p
         else:
             dist_line = ""  
 
+        tier = _classify_odp_tier(item.get('nearest_odp'))
+
         msg = (
-            f"🏢 <b>{idx}. {nama}</b>\n"
-            f"📍 Alamat: {alamat} ({wilayah})\n"
-            f"{dist_line}"
-            f"📌 Status: <b>BELUM BERLANGGANAN</b>\n"
+            f'🏢 <b>{idx}. {nama}</b>\n'
+            f'📍 Alamat: {alamat} ({wilayah})\n'
+            f'{dist_line}'
+            '📌 Status: <b>BELUM BERLANGGANAN</b>\n'
+            f"🎯 Potensi: <b>{tier['short_badge']}</b>\n"
             f"🗺️ <a href='{gmaps}'>Buka Lokasi PT/CV di Google Maps</a>"
         )
 
         keyboard = [
-            [InlineKeyboardButton("📍 Cek ODP Terdekat (<250m)", callback_data=f"check_odp_{prospect_id}")],
-            [InlineKeyboardButton("✅ Tandai Sudah Dikunjungi", callback_data=f"visited_{prospect_id}")]
+            [
+                InlineKeyboardButton(
+                    '📍 Detail ODP & Rekomendasi Jaringan',
+                    callback_data=f'check_odp_{prospect_id}',
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    '✅ Tandai Sudah Dikunjungi',
+                    callback_data=f'visited_{prospect_id}',
+                )
+            ],
         ]
 
         sent_msg = await context.bot.send_message(
@@ -213,17 +297,30 @@ async def send_category_prospect_page(context: ContextTypes.DEFAULT_TYPE, chat_i
         else:
             dist_line = ""  
 
+        tier = _classify_odp_tier(item.get('nearest_odp'))
+
         msg = (
-            f"🏢 <b>{idx}. {nama}</b>\n"
-            f"📍 Alamat: {alamat} ({wilayah})\n"
-            f"{dist_line}"
-            f"📌 Status: <b>BELUM BERLANGGANAN</b>\n"
+            f'🏢 <b>{idx}. {nama}</b>\n'
+            f'📍 Alamat: {alamat} ({wilayah})\n'
+            f'{dist_line}'
+            '📌 Status: <b>BELUM BERLANGGANAN</b>\n'
+            f"🎯 Potensi: <b>{tier['short_badge']}</b>\n"
             f"🗺️ <a href='{gmaps}'>Buka Lokasi PT/CV di Google Maps</a>"
         )
 
         keyboard = [
-            [InlineKeyboardButton("📍 Cek ODP Terdekat (<250m)", callback_data=f"check_odp_{prospect_id}")],
-            [InlineKeyboardButton("✅ Tandai Sudah Dikunjungi", callback_data=f"visited_{prospect_id}")]
+            [
+                InlineKeyboardButton(
+                    '📍 Detail ODP & Rekomendasi Jaringan',
+                    callback_data=f'check_odp_{prospect_id}',
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    '✅ Tandai Sudah Dikunjungi',
+                    callback_data=f'visited_{prospect_id}',
+                )
+            ],
         ]
 
         sent_msg = await context.bot.send_message(
@@ -860,47 +957,44 @@ async def handle_odp_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.message.reply_text("⚠️ Data prospek tidak ditemukan, silakan lakukan pencarian ulang.")
         return
 
-    prospect = item.get('prospect', {})
-    nearest_odp = item.get('nearest_odp', {})
+    prospect = item.get('prospect') or {}
+    nearest_odp = item.get('nearest_odp') or {}
 
-    nama_pt = html.escape(str(prospect.get('name') or prospect.get('nama') or '-'))
+    nama_pt = html.escape(
+        str(prospect.get('name') or prospect.get('nama') or '-')
+    )
     odp_name = html.escape(str(nearest_odp.get('name') or '-'))
-    raw_odp_dist = nearest_odp.get('distance_m') or nearest_odp.get('distance')
-    odp_dist = round(float(raw_odp_dist), 2) if raw_odp_dist is not None else '-'
-    odp_port = nearest_odp.get('available_port', 0)
-    badge = nearest_odp.get('status')
+    tier = _classify_odp_tier(nearest_odp)
 
     odp_lat = nearest_odp.get('latitude')
     odp_lon = nearest_odp.get('longitude')
 
     if odp_lat and odp_lon:
-        odp_gmaps = f"https://www.google.com/maps/search/?api=1&query={odp_lat},{odp_lon}"
+      odp_gmaps = f'https://www.google.com/maps/search/?api=1&query={odp_lat},{odp_lon}'
     else:
-        odp_gmaps = prospect.get('url_gmaps') or f"https://www.google.com/maps/search/?api=1&query={nama_pt.replace(' ', '+')}"
+      odp_gmaps = (
+          prospect.get('url_gmaps')
+          or f"https://www.google.com/maps/search/?api=1&query={nama_pt.replace(' ', '+')}"
+      )
 
-    if badge == 'siap_pasang':
-        badge_icon = "🟢 <b>[SIAP PASANG]</b>"
-        odp_info = (
-            f"📡 Kode ODP: <b>{odp_name}</b>\n"
-            f"📏 Jarak ke PT/CV: <b>{odp_dist} meter</b>\n"
-            f"🔌 Sisa Port: <b>{odp_port} (AVAIL)</b>"
-        )
-    elif badge == 'di_luar_radius':
-        badge_icon = "🟡 <b>[DI LUAR RADIUS >250m]</b>"
-        odp_info = (
-            f"📡 Kode ODP Terdekat: <b>{odp_name}</b>\n"
-            f"📏 Jarak ke PT/CV: <b>{odp_dist} meter</b> (Cukup Jauh)\n"
-            f"🔌 Sisa Port: <b>{odp_port}</b>"
-        )
+    if tier['has_odp']:
+      odp_info = (
+          f'📡 Kode ODP Terdekat: <b>{odp_name}</b>\n'
+          f"📏 Jarak ke PT/CV: <b>{tier['dist']} meter</b>\n"
+          f"🔌 Sisa Port: <b>{tier['port']}</b>\n"
+          f"💡 Saran: <i>{tier['saran']}</i>"
+      )
     else:
-        badge_icon = "🔴 <b>[ODP TIDAK DITEMUKAN / FULL]</b>"
-        odp_info = "⚠️ Tidak ada ODP available dalam radius terdekat dari lokasi ini."
+      odp_info = (
+          '⚠️ Belum ditemukan ODP eksisting dalam jangkauan pencarian.\n'
+          f"💡 Saran: <i>{tier['saran']}</i>"
+      )
 
     response = (
-        f"📡 <b>HASIL PENGECEKAN ODP TERDEKAT</b>\n"
-        f"🏢 Prospek: <b>{nama_pt}</b>\n\n"
-        f"{badge_icon}\n"
-        f"{odp_info}\n"
+        '📡 <b>HASIL ANALISIS ODP & POTENSI JARINGAN</b>\n'
+        f'🏢 Prospek: <b>{nama_pt}</b>\n\n'
+        f"{tier['full_badge']}\n"
+        f'{odp_info}\n'
         f"🗺️ <a href='{odp_gmaps}'>Buka Titik Lokasi ODP di Google Maps</a>"
     )
 

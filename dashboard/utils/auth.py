@@ -1,8 +1,6 @@
-
 import os
 import hmac
 import time
-from datetime import timedelta
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -33,13 +31,33 @@ COOKIE_SAME_SITE = "lax"
 
 def get_cookie_controller():
     """
-    Membuat CookieController satu kali untuk setiap session Streamlit.
+    Membuat CookieController dengan key tetap agar state komponen
+    persisten antar-rerun pada Streamlit.
     """
+    return CookieController(key="tara_cookie_controller")
 
-    if "_tara_cookie_controller" not in st.session_state:
-        st.session_state["_tara_cookie_controller"] = CookieController()
 
-    return st.session_state["_tara_cookie_controller"]
+def _read_cookie_token():
+    """
+    Membaca token cookie secara instan dari HTTP request header (st.context.cookies),
+    dengan fallback ke CookieController jika dibutuhkan.
+    """
+    # 1. Baca langsung dari HTTP Cookie header (instan saat F5 / reload)
+    try:
+        if hasattr(st, "context") and hasattr(st.context, "cookies"):
+            token = st.context.cookies.get(COOKIE_NAME)
+            if token:
+                return token
+    except Exception:
+        pass
+
+    # 2. Fallback melalui CookieController
+    try:
+        controller = get_cookie_controller()
+        cookies = controller.getAll() or {}
+        return cookies.get(COOKIE_NAME) or controller.get(COOKIE_NAME)
+    except Exception:
+        return None
 
 
 # ============================================================
@@ -50,7 +68,6 @@ def get_serializer():
     """
     Membuat serializer untuk token login.
     """
-
     secret = os.getenv("AUTH_TOKEN_SECRET")
 
     if not secret:
@@ -68,7 +85,6 @@ def create_login_token(admin_id):
     """
     Membuat token login berdasarkan ID admin.
     """
-
     serializer = get_serializer()
 
     return serializer.dumps({
@@ -80,7 +96,6 @@ def validate_login_token(token):
     """
     Memvalidasi token dan memastikan akun admin masih tersedia.
     """
-
     if not token:
         return None
 
@@ -126,7 +141,6 @@ def save_login_cookie(admin_id):
     """
     Menyimpan token login ke browser.
     """
-
     token = create_login_token(admin_id)
 
     controller = get_cookie_controller()
@@ -140,49 +154,61 @@ def save_login_cookie(admin_id):
         same_site=COOKIE_SAME_SITE,
     )
 
-    # Beri waktu browser memproses penyimpanan cookie.
-    time.sleep(1)
+    # Beri jeda singkat agar komponen JS sempat menulis document.cookie sebelum switch_page
+    time.sleep(0.35)
 
 
 def restore_login_from_cookie():
     """
-    Memulihkan session login dari cookie browser.
+    Memulihkan session login dari cookie browser tanpa langsung
+    mental ke halaman login pada render pertama setelah reload.
     """
+    # Jika user baru saja klik tombol Keluar, jangan pulihkan cookie lama
+    if st.session_state.get("_tara_logged_out_explicitly"):
+        return False
 
-    controller = get_cookie_controller()
+    # Pastikan komponen CookieController terpasang di halaman
+    get_cookie_controller()
 
-    # Meminta browser mengirimkan seluruh cookie.
-    controller.getAll()
-
-    # Tunggu komponen browser selesai membaca cookie.
-    if not st.session_state.get("_tara_cookie_initialized"):
-        time.sleep(1)
-
-        st.session_state["_tara_cookie_initialized"] = True
-
-    token = controller.get(COOKIE_NAME)
-
+    token = _read_cookie_token()
     admin = validate_login_token(token)
 
     if admin:
         st.session_state["tara_logged_in"] = True
         st.session_state["tara_admin"] = admin
-
+        st.session_state["_tara_cookie_checked"] = True
         return True
 
+    # Jika belum ada token pada pass pertama setelah reload, beri 1 kesempatan
+    # komponen JS selesai sinkronisasi sebelum memutuskan belum login.
+    if not st.session_state.get("_tara_cookie_checked"):
+        st.session_state["_tara_cookie_checked"] = True
+        time.sleep(0.2)
+        st.rerun()
+
     return False
+
 
 def remove_login_cookie():
     """
     Menghapus cookie login dari browser.
     """
-
     controller = get_cookie_controller()
 
     controller.remove(
         COOKIE_NAME,
         path="/",
     )
+    # Timpa dengan nilai kosong dan max_age=0 sebagai pengaman tambahan
+    controller.set(
+        COOKIE_NAME,
+        "",
+        max_age=0,
+        path="/",
+        secure=COOKIE_SECURE,
+        same_site=COOKIE_SAME_SITE,
+    )
+    time.sleep(0.35)
 
 
 # ============================================================
@@ -193,7 +219,6 @@ def init_auth_state():
     """
     Menyiapkan session login TARA.
     """
-
     st.session_state.setdefault(
         "tara_logged_in",
         False,
@@ -216,7 +241,7 @@ def is_logged_in():
     if st.session_state.get("tara_logged_in"):
         return True
 
-    # Jika session baru, coba pulihkan dari cookie.
+    # Jika session baru (misal habis F5/reload), pulihkan dari cookie.
     return restore_login_from_cookie()
 
 
@@ -244,7 +269,6 @@ def authenticate(
     """
     Login menggunakan nama admin dan kode akses.
     """
-
     admin_name = str(admin_name or "").strip().lower()
     access_code = str(access_code or "").strip()
 
@@ -264,7 +288,6 @@ def authenticate(
         )
 
     for account_key in admins:
-
         account = admins[account_key]
 
         stored_name = str(
@@ -287,14 +310,16 @@ def authenticate(
         )
 
         if name_match and code_match:
-
             try:
+                # Hapus flag logout eksplisit saat login kembali
+                st.session_state.pop("_tara_logged_out_explicitly", None)
+
                 # Buat persistent login cookie.
                 save_login_cookie(account_key)
 
                 # Simpan status login pada session Streamlit.
                 st.session_state["tara_logged_in"] = True
-
+                st.session_state["_tara_cookie_checked"] = True
                 st.session_state["tara_admin"] = {
                     "id": account_key,
                     "name": stored_name,
@@ -323,6 +348,9 @@ def logout():
     """
     Logout admin dan membersihkan state sensitif.
     """
+    st.session_state["_tara_logged_out_explicitly"] = True
+    st.session_state["tara_logged_in"] = False
+    st.session_state["tara_admin"] = None
 
     try:
         remove_login_cookie()
@@ -330,12 +358,7 @@ def logout():
         pass
 
     st.session_state.pop(
-        "tara_logged_in",
-        None,
-    )
-
-    st.session_state.pop(
-        "tara_admin",
+        "_tara_cookie_checked",
         None,
     )
 
@@ -345,13 +368,11 @@ def logout():
     )
 
     for key in list(st.session_state.keys()):
-
         if (
             key.startswith("cbase_")
             or key.startswith("odp_")
             or key.startswith("_tara_process_")
         ):
-
             st.session_state.pop(
                 key,
                 None,
@@ -366,7 +387,6 @@ def require_login():
     """
     Memblokir dashboard jika user belum login.
     """
-
     if is_logged_in():
         return
 

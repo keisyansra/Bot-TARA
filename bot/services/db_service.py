@@ -78,7 +78,14 @@ def search_prospects_from_fastapi(
     """Menembak GET /api/prospects/search"""
     try:
         url = f"{FASTAPI_BASE_URL}/api/prospects/search"
-        params = {"query": query, "category": category, "wilayah": wilayah, "limit": limit}
+        params = {"limit": limit}
+        if query:
+            params["query"] = query
+        if category:
+            params["category"] = category
+        if wilayah:
+            params["wilayah"] = wilayah
+
         response = requests.get(url, params=params, timeout=10)
         
         if response.status_code == 200:
@@ -92,7 +99,6 @@ def search_prospects_from_fastapi(
     except Exception as e:
         print(f"❌ Error HTTP ke API (Search): {e}")
     return []
-
 
 def get_desa_kabupaten_from_fastapi():
     """Mengambil daftar Kabupaten/Kota dari GET /api/desa/kabupaten"""
@@ -243,3 +249,62 @@ def search_desa_from_fastapi(nama: str):
         print(f"Error HTTP ke API Desa (Search): {e}")
 
     return {}
+
+async def search_desa_by_location(keyword: str) -> dict:
+    resp = requests.get(
+        f"{FASTAPI_BASE_URL}/api/desa/location-search",
+        params={"nama": keyword},
+        timeout=15
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+async def search_ps_desa_by_customer(keyword: str) -> dict:
+    resp = requests.get(
+        f"{FASTAPI_BASE_URL}/api/desa/customer-search",
+        params={"keyword": keyword},
+        timeout=15
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+async def search_notaris(keyword: str, wilayah: str | None = None) -> dict:
+    params = {"q": keyword}
+    if wilayah:
+        params["wilayah"] = wilayah
+    resp = requests.get(
+        f"{FASTAPI_BASE_URL}/api/notaris/search",
+        params=params,
+        timeout=15
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+async def search_ps_notaris_by_customer(keyword: str) -> dict:
+    resp = requests.get(
+        f"{FASTAPI_BASE_URL}/api/notaris/customer-search",
+        params={"keyword": keyword},
+        timeout=15
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+# async def search_desa_by_location(keyword: str) -> dict:
+#     resp = requests.get(
+#         f"{FASTAPI_BASE_URL}/api/desa/search-location",
+#         params={"q": keyword},
+#         timeout=15
+#     )
+#     resp.raise_for_status()
+#     return resp.json()
+
+# async def search_ps_desa_by_customer(keyword: str) -> dict:
+#     resp = requests.get(
+#         f"{FASTAPI_BASE_URL}/api/desa/search-customer",
+#         params={"q": keyword},
+#         timeout=15
+#     )
+#     resp.raise_for_status()
+#     return resp.json()

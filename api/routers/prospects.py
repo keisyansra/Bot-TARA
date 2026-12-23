@@ -26,6 +26,29 @@ CATEGORY_PATTERNS = {
     "office": ["kantor", "perusahaan"],
 }
 
+def _format_nearest_odp(r):
+  if r["nearest_odp_id"] is None and r["odp_distance_m"] is None:
+    return None
+  return {
+      "id": r["nearest_odp_id"],
+      "name": r["nearest_odp_name"],
+      "latitude": (
+          float(r["nearest_odp_latitude"])
+          if r["nearest_odp_latitude"] is not None
+          else None
+      ),
+      "longitude": (
+          float(r["nearest_odp_longitude"])
+          if r["nearest_odp_longitude"] is not None
+          else None
+      ),
+      "distance_m": (
+          float(r["odp_distance_m"]) if r["odp_distance_m"] is not None else None
+      ),
+      "available_port": r["odp_available_port"],
+      "status": r["badge_status"],
+  }
+
 
 @router.get("/nearby")
 def get_nearby_prospects(
@@ -70,15 +93,16 @@ def get_nearby_prospects(
                 "customer_match_status": r["customer_match_status"],
                 "customer_match_score": float(r["customer_match_score"]) if r["customer_match_score"] is not None else None,
             },
-            "nearest_odp": {
-                "id": r["nearest_odp_id"],
-                "name": r["nearest_odp_name"],
-                "latitude": float(r["nearest_odp_latitude"]) if r["nearest_odp_latitude"] is not None else None,
-                "longitude": float(r["nearest_odp_longitude"]) if r["nearest_odp_longitude"] is not None else None,
-                "distance_m": float(r["odp_distance_m"]) if r["odp_distance_m"] is not None else None,
-                "available_port": r["odp_available_port"],
-                "status": r["badge_status"]
-            } if r["badge_status"] != "odp_tidak_ditemukan" else None
+            "nearest_odp": _format_nearest_odp(r),
+            # "nearest_odp": {
+            #     "id": r["nearest_odp_id"],
+            #     "name": r["nearest_odp_name"],
+            #     "latitude": float(r["nearest_odp_latitude"]) if r["nearest_odp_latitude"] is not None else None,
+            #     "longitude": float(r["nearest_odp_longitude"]) if r["nearest_odp_longitude"] is not None else None,
+            #     "distance_m": float(r["odp_distance_m"]) if r["odp_distance_m"] is not None else None,
+            #     "available_port": r["odp_available_port"],
+            #     "status": r["badge_status"]
+            # } if r["badge_status"] != "odp_tidak_ditemukan" else None
         })
 
     return {"status": "success", "data": formatted_data}
@@ -92,57 +116,50 @@ def search_prospects(
     limit: int = Query(5, ge=1, le=20),
 ):
     """
-    Pencarian prospek by nama (buat kasus sales ketik nama PT, bukan
-    share lokasi). ILIKE dulu buat MVP -- bisa di-upgrade ke pg_trgm
-    similarity nanti kalau butuh toleransi typo yang lebih baik.
+    Pencarian prospek by nama, wilayah, dan/atau kategori usaha.
     """
-    sql = text("""
+    conditions = ["1=1"]
+    params = {"limit": limit}
+
+    if query:
+        conditions.append("nama ILIKE :pattern")
+        params["pattern"] = f"%{query}%"
+
+    if wilayah:
+        conditions.append("wilayah ILIKE :wilayah_pattern")
+        params["wilayah_pattern"] = f"%{wilayah}%"
+
+    category = (category or "all").lower()
+    if category == "company":
+        conditions.append(r"nama ~* '\m(PT|CV|UD)\M'")
+    elif category != "all":
+        patterns = CATEGORY_PATTERNS.get(category)
+        if patterns:
+            conditions.append("""
+                EXISTS (
+                    SELECT 1
+                    FROM unnest(CAST(:category_patterns AS text[])) AS pat
+                    WHERE COALESCE(kategori, '') ILIKE '%' || pat || '%'
+                )
+            """)
+            params["category_patterns"] = patterns
+
+    where_clause = " AND ".join(conditions)
+
+    sql = text(f"""
         SELECT
             prospect_id, nama, alamat, wilayah, kategori, url_gmaps, latitude, longitude,
             customer_match_status, customer_match_score,
             nearest_odp_id, nearest_odp_name, nearest_odp_latitude, nearest_odp_longitude,
             odp_distance_m, odp_available_port, badge_status
         FROM gold.prospect_recommendation
-        WHERE (
-            :query IS NULL
-            OR nama ILIKE :pattern
-        )
-        AND (
-            :wilayah IS NULL
-            OR wilayah ILIKE :wilayah_pattern
-        )
-        AND (
-            :category = 'all'
-            OR (
-                :category = 'company'
-                AND nama ~* '\m(PT|CV|UD)\M'
-            )
-            OR (
-                :category != 'company'
-                AND EXISTS (
-                    SELECT 1
-                    FROM unnest(CAST(:category_patterns AS text[])) AS pattern
-                    WHERE kategori ILIKE '%' || pattern || '%'
-                )
-            )
-        )
+        WHERE {where_clause}
         ORDER BY nama
         LIMIT :limit;
     """)
 
-    category = category or "all"
-    patterns = CATEGORY_PATTERNS.get(category)
-
     with engine.connect() as conn:
-        rows = conn.execute(sql, {
-            "query": query,
-            "pattern": f"%{query}%" if query else None,
-            "wilayah": wilayah,
-            "wilayah_pattern": f"%{wilayah}%" if wilayah else None,
-            "category": category,
-            "category_patterns": patterns,
-            "limit": limit,
-        }).mappings().all()
+        rows = conn.execute(sql, params).mappings().all()
 
     formatted_data = []
     for r in rows:
@@ -159,15 +176,16 @@ def search_prospects(
                 "customer_match_status": r["customer_match_status"],
                 "customer_match_score": float(r["customer_match_score"]) if r["customer_match_score"] is not None else None,
             },
-            "nearest_odp": {
-                "id": r["nearest_odp_id"],
-                "name": r["nearest_odp_name"],
-                "latitude": float(r["nearest_odp_latitude"]) if r["nearest_odp_latitude"] is not None else None,
-                "longitude": float(r["nearest_odp_longitude"]) if r["nearest_odp_longitude"] is not None else None,
-                "distance_m": float(r["odp_distance_m"]) if r["odp_distance_m"] is not None else None,
-                "available_port": r["odp_available_port"],
-                "status": r["badge_status"]
-            } if r["badge_status"] != "odp_tidak_ditemukan" else None
+            "nearest_odp": _format_nearest_odp(r)
+            # "nearest_odp": {
+            #     "id": r["nearest_odp_id"],
+            #     "name": r["nearest_odp_name"],
+            #     "latitude": float(r["nearest_odp_latitude"]) if r["nearest_odp_latitude"] is not None else None,
+            #     "longitude": float(r["nearest_odp_longitude"]) if r["nearest_odp_longitude"] is not None else None,
+            #     "distance_m": float(r["odp_distance_m"]) if r["odp_distance_m"] is not None else None,
+            #     "available_port": r["odp_available_port"],
+            #     "status": r["badge_status"]
+            # } if r["badge_status"] != "odp_tidak_ditemukan" else None
         })
 
     return {"status": "success", "data": formatted_data}

@@ -1,545 +1,453 @@
-
+import html
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
+
 from services.db_service import (
-    get_desa_kabupaten_from_fastapi, 
-    search_desa_from_fastapi,
-    get_desa_summary_from_fastapi,
-    get_desa_kecamatan_from_fastapi
+    search_desa_by_location,
+    search_ps_desa_by_customer,
+    get_nearby_odps_from_fastapi,
 )
+from services.external_api import search_location
+
+FLOW3_PAGE_SIZE = 5
 
 
-# ==========================================
-# FLOW 3: DATA DESA
-# ==========================================
+def _menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📍 Cari Pelanggan Berdasarkan Lokasi", callback_data="flow3_by_location")],
+        [InlineKeyboardButton("👤 Cari Pelanggan Berdasarkan Nama", callback_data="flow3_by_name")],
+        [InlineKeyboardButton("🔙 Kembali ke Menu Utama", callback_data="menu_back_main")],
+    ])
+
+
+def _after_search_keyboard(mode: str) -> InlineKeyboardMarkup:
+    again_cb = "flow3_by_location" if mode == "location" else "flow3_by_name"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔍 Cari Lagi", callback_data=again_cb)],
+        [InlineKeyboardButton("📋 Menu Data Desa", callback_data="flow3_back_menu")],
+        [InlineKeyboardButton("🏠 Menu Utama", callback_data="menu_back_main")],
+    ])
+
+
+async def _clear_flow3_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    old_msg_ids = context.user_data.get("flow3_last_message_ids", [])
+    for msg_id in old_msg_ids:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
+        except Exception:
+            pass
+    context.user_data["flow3_last_message_ids"] = []
+
+async def send_flow3_location_page(context: ContextTypes.DEFAULT_TYPE, chat_id: int, page: int = 0):
+    results = context.user_data.get("flow3_location_results", [])
+    keyword = context.user_data.get("flow3_last_keyword", "")
+
+    if not results:
+        return
+
+    max_page = (len(results) - 1) // FLOW3_PAGE_SIZE
+    page = max(0, min(page, max_page))
+    start_idx = page * FLOW3_PAGE_SIZE
+    end_idx = start_idx + FLOW3_PAGE_SIZE
+    page_items = results[start_idx:end_idx]
+
+    new_msg_ids = []
+
+    for offset, item in enumerate(page_items):
+        global_idx = start_idx + offset
+        nomor_tampil = global_idx + 1
+
+        desa = html.escape(item["nama_desa"])
+        kec = html.escape(item["kecamatan"])
+        kab = html.escape(item["kab_kota"])
+        status_sumber = item.get("status_berlangganan_sumber")
+        final_customers = item.get("final_customers", [])
+        pending_customers = item.get("pending_customers", [])
+
+        gmaps_query = f"Kantor+Desa+{item['nama_desa']}+{item['kecamatan']}+{item['kab_kota']}".replace(" ", "+")
+        gmaps_url = f"https://www.google.com/maps/search/?api=1&query={gmaps_query}"
+
+        lines = [
+            f"🏘 <b>{nomor_tampil}. Desa {desa}</b>",
+            f"📍 Kecamatan: {kec} ({kab})",
+        ]
+
+        if status_sumber:
+            lines.append(f"📌 Status: <b>{html.escape(status_sumber)}</b>")
+
+        if not final_customers and not pending_customers:
+            lines.append("👤 Pelanggan: <i>Belum ada data pelanggan terpetakan</i>")
+        else:
+            lines.append("👤 <b>Pelanggan Terpetakan:</b>")
+            for idx_c, cust in enumerate(final_customers, start=1):
+                cname = html.escape(cust["customer_name"])
+                lines.append(f"   {idx_c}. <b>{cname}</b> (Sudah Dimapping)")
+            for idx_p, cand in enumerate(pending_customers, start=len(final_customers) + 1):
+                cname = html.escape(cand["customer_name"])
+                total_cands = cand.get("total_candidates", 0)
+                ket = f"Kandidat {total_cands} desa - Perlu Verifikasi Admin" if total_cands > 1 else "Perlu Verifikasi Admin"
+                lines.append(f"   {idx_p}. <b>{cname}</b> ({ket})")
+
+        lines.append(f"🗺️ <a href='{gmaps_url}'>Buka Lokasi Desa di Google Maps</a>")
+
+
+        sent_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text="\n".join(lines),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+        new_msg_ids.append(sent_msg.message_id)
+
+    nav_buttons = []
+    pagination_row = []
+
+    if page > 0:
+        prev_start = (page - 1) * FLOW3_PAGE_SIZE + 1
+        prev_end = page * FLOW3_PAGE_SIZE
+        pagination_row.append(
+            InlineKeyboardButton(f"⬅️ Sebelumnya ({prev_start}-{prev_end})", callback_data=f"flow3_loc_page_{page - 1}")
+        )
+
+    if end_idx < len(results):
+        next_count = min(FLOW3_PAGE_SIZE, len(results) - end_idx)
+        next_range = f"{end_idx + 1}-{end_idx + next_count}"
+        pagination_row.append(
+            InlineKeyboardButton(f"➡️ Selanjutnya ({next_range})", callback_data=f"flow3_loc_page_{page + 1}")
+        )
+
+    if pagination_row:
+        nav_buttons.append(pagination_row)
+
+    nav_buttons.append([InlineKeyboardButton("🔍 Cari Desa Lain", callback_data="flow3_by_location")])
+    nav_buttons.append([InlineKeyboardButton("📋 Menu Data Desa", callback_data="flow3_back_menu")])
+    nav_buttons.append([InlineKeyboardButton("🏠 Menu Utama", callback_data="menu_back_main")])
+
+    total_items = len(results)
+    current_shown = min(end_idx, total_items)
+
+    nav_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"✅ Menampilkan <b>{start_idx + 1}-{current_shown} dari {total_items}</b> desa "
+            f"untuk kata kunci \"<b>{html.escape(keyword)}</b>\":"
+        ),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(nav_buttons),
+    )
+    new_msg_ids.append(nav_msg.message_id)
+    context.user_data["flow3_last_message_ids"] = new_msg_ids
+
+
+async def send_flow3_name_page(context: ContextTypes.DEFAULT_TYPE, chat_id: int, page: int = 0):
+    results = context.user_data.get("flow3_name_results", [])
+    keyword = context.user_data.get("flow3_last_keyword", "")
+
+    if not results:
+        return
+
+    max_page = (len(results) - 1) // FLOW3_PAGE_SIZE
+    page = max(0, min(page, max_page))
+    start_idx = page * FLOW3_PAGE_SIZE
+    end_idx = start_idx + FLOW3_PAGE_SIZE
+    page_items = results[start_idx:end_idx]
+
+    new_msg_ids = []
+
+    for offset, row in enumerate(page_items):
+        global_idx = start_idx + offset
+        nomor_tampil = global_idx + 1
+
+        cname = html.escape(row["customer_name"])
+        caddr = html.escape(row["customer_address"])
+        gmaps_query = f"{row['customer_name']}+{row['customer_address']}".replace(" ", "+")
+        gmaps_url = f"https://www.google.com/maps/search/?api=1&query={gmaps_query}"
+
+        msg = (
+            f"👤 <b>{nomor_tampil}. {cname}</b>\n"
+            f"📍 Alamat: {caddr}\n"
+            f"📌 Sumber: <b>DATA PS DESA</b>\n"
+            f"🗺️ <a href='{gmaps_url}'>Buka Lokasi di Google Maps</a>"
+        )
+
+        sent_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=msg,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+        new_msg_ids.append(sent_msg.message_id)
+
+    nav_buttons = []
+    pagination_row = []
+
+    if page > 0:
+        prev_start = (page - 1) * FLOW3_PAGE_SIZE + 1
+        prev_end = page * FLOW3_PAGE_SIZE
+        pagination_row.append(
+            InlineKeyboardButton(f"⬅️ Sebelumnya ({prev_start}-{prev_end})", callback_data=f"flow3_name_page_{page - 1}")
+        )
+
+    if end_idx < len(results):
+        next_count = min(FLOW3_PAGE_SIZE, len(results) - end_idx)
+        next_range = f"{end_idx + 1}-{end_idx + next_count}"
+        pagination_row.append(
+            InlineKeyboardButton(f"➡️ Selanjutnya ({next_range})", callback_data=f"flow3_name_page_{page + 1}")
+        )
+
+    if pagination_row:
+        nav_buttons.append(pagination_row)
+
+    nav_buttons.append([InlineKeyboardButton("🔍 Cari Pelanggan Lain", callback_data="flow3_by_name")])
+    nav_buttons.append([InlineKeyboardButton("📋 Menu Data Desa", callback_data="flow3_back_menu")])
+    nav_buttons.append([InlineKeyboardButton("🏠 Menu Utama", callback_data="menu_back_main")])
+
+    total_items = len(results)
+    current_shown = min(end_idx, total_items)
+
+    nav_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"✅ Menampilkan <b>{start_idx + 1}-{current_shown} dari {total_items}</b> pelanggan "
+            f"untuk kata kunci \"<b>{html.escape(keyword)}</b>\":"
+        ),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(nav_buttons),
+    )
+    new_msg_ids.append(nav_msg.message_id)
+    context.user_data["flow3_last_message_ids"] = new_msg_ids
+
 
 async def handle_flow3_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Menampilkan menu utama DATA DESA."""
+    context.user_data["active_flow"] = "flow3"
+    context.user_data.pop("flow3_search_mode", None)
+
+    text = (
+        "🏘 <b>DATA DESA</b>\n\n"
+        "Silakan pilih jenis pencarian informasi pelanggan:"
+    )
+
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.edit_message_text(
+            text=text,
+            parse_mode="HTML",
+            reply_markup=_menu_keyboard(),
+        )
+    else:
+        await update.message.reply_text(
+            text=text,
+            parse_mode="HTML",
+            reply_markup=_menu_keyboard(),
+        )
+
+
+async def handle_flow3_options(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
 
     context.user_data["active_flow"] = "flow3"
 
-    query = update.callback_query
-    await query.answer()
-
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "🔎 Cari Berdasarkan Nama Desa",
-                callback_data="flow3_by_name"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🌐 Cari Berdasarkan Wilayah Administratif",
-                callback_data="flow3_by_region"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🔙 Kembali ke Menu Utama",
-                callback_data="menu_back_main"
-            )
-        ]
-    ]
-
-    await query.message.edit_text(
-        "🏘️ <b>FITUR 3: DATA DESA</b>\n\n"
-        "Fitur ini digunakan untuk mencari informasi desa "
-        "dan mengetahui status berlangganan layanan.\n\n"
-        "Silakan pilih metode pencarian:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-
-# ==========================================
-# PILIHAN METODE PENCARIAN
-# ==========================================
-
-async def handle_flow3_options(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Menangani pilihan metode pencarian DATA DESA."""
-
-    query = update.callback_query
-    await query.answer()
-
-    if query.data == "flow3_by_name":
-
+    if query.data == "flow3_by_location":
+        context.user_data["flow3_search_mode"] = "location"
+        await query.edit_message_text(
+            "📍 <b>Cari Pelanggan Berdasarkan Lokasi</b>\n\n"
+            "Masukkan nama <b>Desa atau Kelurahan</b> yang ingin dicari (contoh: <code>Mrican</code>):",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Kembali", callback_data="flow3_back_menu")]]),
+        )
+    elif query.data == "flow3_by_name":
         context.user_data["flow3_search_mode"] = "name"
-
-        keyboard = [
-            [
-                InlineKeyboardButton(
-                    "🔙 Kembali ke DATA DESA",
-                    callback_data="menu_flow3"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "🏠 Menu Utama",
-                    callback_data="menu_back_main"
-                )
-            ]
-        ]
-
-        await query.message.edit_text(
-            "🔎 <b>CARI BERDASARKAN NAMA DESA</b>\n\n"
-            "Silakan ketik nama desa atau kelurahan yang ingin dicari.\n\n"
-            "Contoh:\n"
-            "• Amadanom\n"
-            "• Sitiarjo\n"
-            "• Kromengan",
+        await query.edit_message_text(
+            "👤 <b>Cari Pelanggan Berdasarkan Nama</b>\n\n"
+            "Masukkan <b>Nama Pelanggan</b> atau <b>Alamat Pelanggan</b> (contoh: <code>Balai Desa Mrican</code>):",
             parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Kembali", callback_data="flow3_back_menu")]]),
         )
 
-    elif query.data == "flow3_by_region":
 
-        context.user_data["flow3_search_mode"] = "region"
-
-        await handle_flow3_kabupaten(update, context)
-
-
-async def handle_flow3_kabupaten(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Menampilkan daftar Kabupaten/Kota."""
-
-    query = update.callback_query
-    await query.answer()
-
-    # Ambil data Kabupaten/Kota dari FastAPI
-    kabupaten_list = get_desa_kabupaten_from_fastapi()
-
-    if not kabupaten_list:
-        await query.message.edit_text(
-            "Data Kabupaten/Kota belum tersedia atau gagal diambil dari server."
-        )
-        return
-
-    keyboard = []
-
-    # Setiap tombol berisi nama Kabupaten/Kota
-    for i in range(0, len(kabupaten_list), 2):
-        row = []
-        for item in kabupaten_list[i:i + 2]:
-            nama_kabupaten = item["kabupaten_kota"]
-            row.append(
-                InlineKeyboardButton(
-                    nama_kabupaten,
-                    callback_data=f"flow3_kab_{nama_kabupaten}"
-                )
-            )
-        keyboard.append(row)
-
-    keyboard.append([
-        InlineKeyboardButton(
-            "Kembali",
-            callback_data="menu_flow3"
-        )
-    ])
-
-    await query.message.edit_text(
-        "<b>PILIH KABUPATEN/KOTA</b>\n\n"
-        "Silakan pilih wilayah yang ingin kamu cari:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-
-async def handle_flow3_pilih_kabupaten(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    """Menangani pilihan Kabupaten/Kota."""
-
-    query = update.callback_query
-    await query.answer()
-
-    # Ambil nama Kabupaten/Kota dari callback_data
-    nama_kabupaten = query.data.replace("flow3_kab_", "", 1)
-
-    context.user_data["flow3_kabupaten"] = nama_kabupaten
-
-    # Ambil ringkasan status berlangganan
-    result = get_desa_summary_from_fastapi(nama_kabupaten)
-
-    if not result:
-        await query.message.edit_text(
-            "Maaf, data wilayah gagal diambil. Silakan coba lagi."
-        )
-        return
-
-    # Ambil jumlah berdasarkan status
-    belum = result.get("belum_berlangganan", 0)
-    sudah = result.get("sudah_berlangganan", 0)
-    total = result.get("total_desa", 0)
-
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "BELUM BERLANGGANAN",
-                callback_data="flow3_status_BELUM"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "SUDAH BERLANGGANAN",
-                callback_data="flow3_status_SUDAH"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "⬅️ Kembali Pilih Kabupaten/Kota",
-                callback_data="flow3_by_region"
-            )
-        ]
-    ]
-
-    await query.message.edit_text(
-        f"<b>WILAYAH: {nama_kabupaten}</b>\n\n"
-        f"Total data: {total}\n"
-        f"Belum berlangganan: {belum}\n"
-        f"Sudah berlangganan: {sudah}\n\n"
-        "Silakan pilih status berlangganan:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-async def handle_flow3_pilih_status(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    """Menangani pilihan status berlangganan."""
-
-    query = update.callback_query
-    await query.answer()
-
-    pilihan_status = query.data.replace("flow3_status_", "", 1)
-
-    if pilihan_status == "BELUM":
-        status = "BELUM BERLANGGANAN"
-    else:
-        status = "SUDAH BERLANGGANAN"
-
-    context.user_data["flow3_status"] = status
-
-    nama_kabupaten = context.user_data.get("flow3_kabupaten")
-
-    if not nama_kabupaten:
-        await query.message.edit_text(
-            "Kabupaten/Kota belum dipilih. Silakan ulangi pencarian."
-        )
-        return
-
-    result = get_desa_kecamatan_from_fastapi(
-        nama_kabupaten,
-        status
-    )
-
-    if not result:
-        await query.message.edit_text(
-            "Maaf, daftar Kecamatan gagal diambil. Silakan coba lagi."
-        )
-        return
-
-    daftar_kecamatan = [
-        item.get("kecamatan")
-        for item in result
-        if isinstance(item, dict) and item.get("kecamatan")
-    ]
-
-    if not daftar_kecamatan:
-        await query.message.edit_text(
-            "Tidak ditemukan Kecamatan untuk wilayah tersebut."
-        )
-        return
-
-    # Simpan daftar Kecamatan dan halaman aktif
-    context.user_data["flow3_daftar_kecamatan"] = daftar_kecamatan
-    context.user_data["flow3_halaman_kecamatan"] = 1
-
-    await tampilkan_daftar_kecamatan(query, context, 1)
-
-
-async def tampilkan_daftar_kecamatan(query, context, halaman):
-    """Menampilkan daftar Kecamatan berdasarkan halaman."""
-
-    daftar_kecamatan = context.user_data.get(
-        "flow3_daftar_kecamatan", []
-    )
-
-    nama_kabupaten = context.user_data.get("flow3_kabupaten")
-    status = context.user_data.get("flow3_status")
-
-    jumlah_per_halaman = 10
-    total_halaman = (
-        len(daftar_kecamatan) + jumlah_per_halaman - 1
-    ) // jumlah_per_halaman
-
-    # Pastikan halaman tidak melebihi batas
-    halaman = max(1, min(halaman, total_halaman))
-
-    context.user_data["flow3_halaman_kecamatan"] = halaman
-
-    # Mengambil Kecamatan sesuai halaman
-    mulai = (halaman - 1) * jumlah_per_halaman
-    akhir = mulai + jumlah_per_halaman
-
-    kecamatan_halaman = daftar_kecamatan[mulai:akhir]
-
-    # Tombol Semua Kecamatan
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "SEMUA KECAMATAN",
-                callback_data="flow3_kec_semua"
-            )
-        ]
-    ]
-
-    # Tombol Kecamatan dalam 2 kolom
-    for i in range(0, len(kecamatan_halaman), 2):
-        baris = []
-
-        for kecamatan in kecamatan_halaman[i:i + 2]:
-            baris.append(
-                InlineKeyboardButton(
-                    kecamatan,
-                    callback_data=f"flow3_kec_{kecamatan}"
-                )
-            )
-
-        keyboard.append(baris)
-
-    # Tombol navigasi halaman
-    navigasi = []
-
-    if halaman > 1:
-        navigasi.append(
-            InlineKeyboardButton(
-                "⬅️ Sebelumnya",
-                callback_data=f"flow3_kec_page_{halaman - 1}"
-            )
-        )
-
-    if halaman < total_halaman:
-        navigasi.append(
-            InlineKeyboardButton(
-                "Berikutnya ➡️",
-                callback_data=f"flow3_kec_page_{halaman + 1}"
-            )
-        )
-
-    if navigasi:
-        keyboard.append(navigasi)
-
-    keyboard.append([
-        InlineKeyboardButton(
-            "⬅️ Kembali Pilih Status",
-            callback_data="flow3_by_region"
-        )
-    ])
-
-    await query.message.edit_text(
-        f"<b>WILAYAH: {nama_kabupaten}</b>\n"
-        f"<b>STATUS: {status}</b>\n\n"
-        f"Ditemukan {len(daftar_kecamatan)} Kecamatan.\n"
-        f"Halaman {halaman} dari {total_halaman}.\n\n"
-        "Silakan pilih Kecamatan:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-async def handle_flow3_kembali_status(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    """Kembali ke halaman pilihan status berlangganan."""
-
-    query = update.callback_query
-    await query.answer()
-
-    nama_kabupaten = context.user_data.get("flow3_kabupaten")
-
-    if not nama_kabupaten:
-        await query.message.edit_text(
-            "Kabupaten/Kota belum dipilih. Silakan ulangi pencarian."
-        )
-        return
-
-    result = get_desa_summary_from_fastapi(nama_kabupaten)
-
-    if not result:
-        await query.message.edit_text(
-            "Maaf, data wilayah gagal diambil."
-        )
-        return
-
-    belum = result.get("belum_berlangganan", 0)
-    sudah = result.get("sudah_berlangganan", 0)
-    total = result.get("total_desa", 0)
-
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "BELUM BERLANGGANAN",
-                callback_data="flow3_status_BELUM"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "SUDAH BERLANGGANAN",
-                callback_data="flow3_status_SUDAH"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "Kembali Pilih Kabupaten/Kota",
-                callback_data="flow3_by_region"
-            )
-        ]
-    ]
-
-    await query.message.edit_text(
-        f"<b>WILAYAH: {nama_kabupaten}</b>\n\n"
-        f"Total data desa: {total}\n"
-        f"Belum berlangganan: {belum}\n"
-        f"Sudah berlangganan: {sudah}\n\n"
-        "Silakan pilih status berlangganan:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-async def handle_flow3_paginasi_kecamatan(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    """Menangani navigasi halaman daftar Kecamatan."""
-
-    query = update.callback_query
-    await query.answer()
-
-    halaman = int(query.data.replace("flow3_kec_page_", "", 1))
-
-    await tampilkan_daftar_kecamatan(query, context, halaman)
-
-
-
-# ==========================================
-# PENCARIAN DESA BERDASARKAN NAMA
-# ==========================================
-
-
-async def handle_flow3_name_search(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    """Menangani pencarian desa berdasarkan nama."""
-
-    nama_desa = update.message.text.strip()
-
-    if not nama_desa:
-        await update.message.reply_text(
-            "Silakan masukkan nama desa yang ingin dicari."
-        )
-        return
-
-    # Keyboard tombol kembali
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "⬅️ Kembali ke Menu DATA DESA",
-                callback_data="flow3_back_menu"
-            )
-        ]
-    ]
-
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
-    # Panggil API FastAPI
-    result = search_desa_from_fastapi(nama_desa)
-
-    if not result:
-        await update.message.reply_text(
-            "Maaf, terjadi kendala saat mengambil data desa. "
-            "Silakan coba beberapa saat lagi.",
-            reply_markup=reply_markup
-        )
-        return
-
-    match_type = result.get("match_type")
-    data = result.get("data", [])
-    suggestions = result.get("suggestions", [])
-
-    # Jika nama desa ditemukan
-    if match_type == "exact" and data:
-
-        pesan = (
-            f"🔎 <b>HASIL PENCARIAN DESA</b>\n\n"
-            f"Kata kunci: {nama_desa}\n"
-            f"Jumlah hasil: {len(data)}\n\n"
-        )
-
-        for i, desa in enumerate(data, start=1):
-            pesan += (
-                f"<b>{i}. {desa['desa_kelurahan']}</b>\n"
-                f"Kecamatan: {desa['kecamatan']}\n"
-                f"Kabupaten/Kota: {desa['kabupaten_kota']}\n"
-                f"Status: {desa['status_berlangganan']}\n\n"
-            )
-
-        await update.message.reply_text(
-            pesan,
-            parse_mode="HTML",
-            reply_markup=reply_markup
-        )
-        return
-
-    # Jika nama tidak ditemukan tetapi ada saran
-    if match_type == "suggestion" and suggestions:
-
-        keyboard_saran = []
-
-        for item in suggestions:
-            nama_saran = item["nama_desa"]
-
-            keyboard_saran.append([
-                InlineKeyboardButton(
-                    nama_saran,
-                    callback_data=f"flow3_suggest_{nama_saran}"
-                )
-            ])
-
-        # Tambahkan tombol kembali
-        keyboard_saran.append([
-            InlineKeyboardButton(
-                "⬅️ Kembali ke Menu DATA DESA",
-                callback_data="flow3_back_menu"
-            )
-        ])
-
-        await update.message.reply_text(
-            f"Maaf, desa dengan nama <b>{nama_desa}</b> "
-            "tidak ditemukan.\n\n"
-            "Apakah yang kamu maksud salah satu desa berikut?",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(keyboard_saran)
-        )
-        return
-
-    # Jika benar-benar tidak ditemukan
-    await update.message.reply_text(
-        f"Maaf, desa dengan nama <b>{nama_desa}</b> "
-        "tidak ditemukan.\n\n"
-        "Silakan periksa kembali penulisan nama desa.",
-        parse_mode="HTML",
-        reply_markup=reply_markup
-    )
-
-
-async def handle_flow3_back_menu(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    query = update.callback_query
-    await query.answer()
-
+async def handle_flow3_back_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await handle_flow3_menu(update, context)
+
+
+async def handle_flow3_location_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyword = (update.message.text or "").strip()
+    chat_id = update.effective_chat.id
+
+    if not keyword:
+        await update.message.reply_text("⚠️ Kata kunci tidak boleh kosong. Silakan masukkan nama desa:")
+        return
+
+    loading_msg = await update.message.reply_text(
+        f"🔍 Mencari data desa: <b>{html.escape(keyword)}</b>...",
+        parse_mode="HTML",
+    )
+
+    try:
+        data = await search_desa_by_location(keyword)
+    except Exception as e:
+        await loading_msg.edit_text(
+            f"❌ Terjadi gangguan saat mengambil data desa: <code>{html.escape(str(e))}</code>",
+            parse_mode="HTML",
+            reply_markup=_after_search_keyboard("location"),
+        )
+        return
+
+    results = data.get("results", [])
+    if not results:
+        await loading_msg.edit_text(
+            f"❌ Desa dengan kata kunci <b>{html.escape(keyword)}</b> tidak ditemukan pada data master desa.",
+            parse_mode="HTML",
+            reply_markup=_after_search_keyboard("location"),
+        )
+        return
+
+    try:
+        await loading_msg.delete()
+    except Exception:
+        pass
+
+    context.user_data["flow3_location_results"] = results
+    context.user_data["flow3_last_keyword"] = keyword
+
+    await _clear_flow3_messages(context, chat_id)
+    await send_flow3_location_page(context, chat_id=chat_id, page=0)
+
+
+async def handle_flow3_name_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyword = (update.message.text or "").strip()
+    chat_id = update.effective_chat.id
+
+    if not keyword:
+        await update.message.reply_text("⚠️ Kata kunci tidak boleh kosong. Silakan masukkan nama atau alamat pelanggan:")
+        return
+
+    loading_msg = await update.message.reply_text(
+        f"🔍 Mencari pelanggan desa: <b>{html.escape(keyword)}</b>...",
+        parse_mode="HTML",
+    )
+
+    try:
+        data = await search_ps_desa_by_customer(keyword)
+    except Exception as e:
+        await loading_msg.edit_text(
+            f"❌ Terjadi gangguan saat mencari data pelanggan: <code>{html.escape(str(e))}</code>",
+            parse_mode="HTML",
+            reply_markup=_after_search_keyboard("name"),
+        )
+        return
+
+    results = data.get("results", [])
+    if not results:
+        await loading_msg.edit_text(
+            "❌ Data pelanggan tidak ditemukan di DATA PS DESA. Silakan periksa kembali nama atau alamat yang dimasukkan.",
+            reply_markup=_after_search_keyboard("name"),
+        )
+        return
+
+    try:
+        await loading_msg.delete()
+    except Exception:
+        pass
+
+    context.user_data["flow3_name_results"] = results
+    context.user_data["flow3_last_keyword"] = keyword
+
+    await _clear_flow3_messages(context, chat_id)
+    await send_flow3_name_page(context, chat_id=chat_id, page=0)
+
+
+async def handle_flow3_pagination(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chat_id = update.effective_chat.id
+
+    await _clear_flow3_messages(context, chat_id)
+
+    if query.data.startswith("flow3_loc_page_"):
+        page = int(query.data.replace("flow3_loc_page_", ""))
+        await send_flow3_location_page(context, chat_id=chat_id, page=page)
+    elif query.data.startswith("flow3_name_page_"):
+        page = int(query.data.replace("flow3_name_page_", ""))
+        await send_flow3_name_page(context, chat_id=chat_id, page=page)
+
+
+# async def handle_flow3_odp_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+#     query = update.callback_query
+#     await query.answer("⏳ Sedang mengecek ODP terdekat...")
+
+#     data_cb = query.data
+#     keyboard_quick_nav = [
+#         [
+#             InlineKeyboardButton("📋 Menu Data Desa", callback_data="flow3_back_menu"),
+#             InlineKeyboardButton("🏠 Menu Utama", callback_data="menu_back_main"),
+#         ]
+#     ]
+
+#     if data_cb.startswith("desa_odp_loc_"):
+#         idx = int(data_cb.replace("desa_odp_loc_", ""))
+#         results = context.user_data.get("flow3_location_results", [])
+#         if idx >= len(results):
+#             await query.message.reply_text("⚠️ Sesi pencarian desa sudah kedaluwarsa, silakan cari ulang.")
+#             return
+
+#         item = results[idx]
+#         title = f"Desa {item['nama_desa']}, Kec. {item['kecamatan']}"
+#         search_queries = [
+#             f"Kantor Desa {item['nama_desa']}, {item['kecamatan']}, {item['kab_kota']}",
+#             f"{item['nama_desa']}, {item['kecamatan']}, {item['kab_kota']}",
+#         ]
+#         gmaps_fallback = f"https://www.google.com/maps/search/?api=1&query={title.replace(' ', '+')}"
+
+#     else:
+#         idx = int(data_cb.replace("desa_odp_name_", ""))
+#         results = context.user_data.get("flow3_name_results", [])
+#         if idx >= len(results):
+#             await query.message.reply_text("⚠️ Sesi pencarian pelanggan sudah kedaluwarsa, silakan cari ulang.")
+#             return
+
+#         row = results[idx]
+#         title = row["customer_name"]
+#         search_queries = [
+#             f"{row['customer_name']}, {row['customer_address']}",
+#             row["customer_address"],
+#         ]
+#         gmaps_fallback = f"https://www.google.com/maps/search/?api=1&query={title.replace(' ', '+')}"
+
+#     geo = None
+#     for q in search_queries:
+#         geo = search_location(q)
+#         if geo:
+#             break
+
+#     if not geo:
+#         response = (
+#             f"📡 <b>HASIL PENGECEKAN ODP TERDEKAT</b>\n"
+#             f"🏘 Target: <b>{html.escape(title)}</b>\n\n"
+#             f"⚠️ Koordinat titik desa/pelanggan tidak ditemukan secara otomatis di peta.\n"
+#             f"🗺️ <a href='{gmaps_fallback}'>Cek Lokasi Manual di Google Maps</a>"
+#         )
+#     else:
+#         odps = get_nearby_odps_from_fastapi(
+#             lat=geo["latitude"],
+#             lon=geo["longitude"],
+#             limit=1,
+#         )
+#         response = _format_odp_response(
+#             title=title,
+#             location_label=geo.get("display_name", title),
+#             gmaps_fallback=gmaps_fallback,
+#             odps=odps,
+#         )
+
+#     sent_msg = await query.message.reply_text(
+#         text=response,
+#         parse_mode="HTML",
+#         disable_web_page_preview=True,
+#         reply_to_message_id=query.message.message_id,
+#         reply_markup=InlineKeyboardMarkup(keyboard_quick_nav),
+#     )
+
+#     last_ids = context.user_data.get("flow3_last_message_ids", [])
+#     last_ids.append(sent_msg.message_id)
+#     context.user_data["flow3_last_message_ids"] = last_ids

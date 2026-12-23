@@ -1,3 +1,4 @@
+import json
 import re
 import unicodedata
 import uuid
@@ -196,16 +197,25 @@ def siapkan_referensi_desa(df_desa):
     return referensi
 
 
+def gabung_kandidat_unik(cands_pertama, cands_kedua):
+    """Menggabungkan daftar kandidat berdasarkan index referensi desa tanpa duplikat."""
+    terlihat = set()
+    hasil = []
+    for item in list(cands_pertama) + list(cands_kedua):
+        idx_ref = item[2]
+        if idx_ref not in terlihat:
+            terlihat.add(idx_ref)
+            hasil.append(item)
+    return hasil
+
 
 def buat_hasil_matching(df_ps):
     """
     Matching nama dan alamat secara independen,
-    kemudian membandingkan kedua hasilnya.
+    kemudian membandingkan kedua hasilnya sambil mempertahankan kandidat.
     """
-
     hasil = {}
 
-    # Daftar kabupaten yang belum tersedia di DATA DESA.
     kabupaten_luar = {
         "trenggalek",
         "tulungagung",
@@ -214,24 +224,12 @@ def buat_hasil_matching(df_ps):
     }
 
     for i, row in df_ps.iterrows():
+        hasil_nama = cocokkan(ngram(row["nama_n"]), row["nama_n"])
+        hasil_alamat = cocokkan(ngram(row["alamat_n"]), row["alamat_n"])
 
-        # 1. Matching berdasarkan nama pelanggan.
-        hasil_nama = cocokkan(
-            ngram(row["nama_n"]),
-            row["nama_n"],
-        )
-
-        # 2. Matching berdasarkan alamat pelanggan.
-        hasil_alamat = cocokkan(
-            ngram(row["alamat_n"]),
-            row["alamat_n"],
-        )
-
-        # Fungsi untuk mengambil ID desa dari hasil UNIK.
         def ambil_desa_id(result):
             if result["status"] != "UNIK":
                 return None
-
             desa_index = result["cands"][0][2]
             return int(D.loc[desa_index, "desa_id"])
 
@@ -241,34 +239,78 @@ def buat_hasil_matching(df_ps):
         status_nama = hasil_nama["status"]
         status_alamat = hasil_alamat["status"]
 
-        # 3. Tentukan status akhir berdasarkan kedua sumber.
         if status_nama == "UNIK" and status_alamat == "UNIK":
-
             if id_nama == id_alamat:
                 status_akhir = "UNIK"
                 sumber = "NAMA+ALAMAT"
                 kandidat_akhir = hasil_nama["cands"]
             else:
+                # Keduanya unik tetapi berbeda desa -> simpan kedua kandidat untuk admin
                 status_akhir = "PERLU_REVIEW"
                 sumber = "KONFLIK_NAMA_ALAMAT"
-                kandidat_akhir = []
+                kandidat_akhir = gabung_kandidat_unik(
+                    hasil_nama["cands"], hasil_alamat["cands"]
+                )
 
         elif status_nama == "AMBIGU" or status_alamat == "AMBIGU":
-
-            status_akhir = "AMBIGU"
-            sumber = "NAMA+ALAMAT"
-
             if status_nama == "UNIK":
-                kandidat_akhir = hasil_nama["cands"]
+                # Nama sudah unik, alamat ambigu -> cek apakah id_nama ada di kandidat alamat
+                idx_alamat_set = {c[2] for c in hasil_alamat["cands"]}
+                if hasil_nama["cands"][0][2] in idx_alamat_set:
+                    status_akhir = "UNIK"
+                    sumber = "NAMA+ALAMAT"
+                    kandidat_akhir = hasil_nama["cands"]
+                else:
+                    status_akhir = "PERLU_REVIEW"
+                    sumber = "NAMA+ALAMAT"
+                    kandidat_akhir = gabung_kandidat_unik(
+                        hasil_nama["cands"], hasil_alamat["cands"]
+                    )
             elif status_alamat == "UNIK":
-                kandidat_akhir = hasil_alamat["cands"]
+                idx_nama_set = {c[2] for c in hasil_nama["cands"]}
+                if hasil_alamat["cands"][0][2] in idx_nama_set:
+                    status_akhir = "UNIK"
+                    sumber = "NAMA+ALAMAT"
+                    kandidat_akhir = hasil_alamat["cands"]
+                else:
+                    status_akhir = "PERLU_REVIEW"
+                    sumber = "NAMA+ALAMAT"
+                    kandidat_akhir = gabung_kandidat_unik(
+                        hasil_alamat["cands"], hasil_nama["cands"]
+                    )
             else:
-                kandidat_akhir = []
+                # Keduanya AMBIGU (atau salah satu AMBIGU dan lainnya KOSONG/TIDAK_ADA)
+                if status_nama == "AMBIGU" and status_alamat == "AMBIGU":
+                    map_nama = {c[2]: c for c in hasil_nama["cands"]}
+                    map_alamat = {c[2]: c for c in hasil_alamat["cands"]}
+                    irisan_idx = [idx for idx in map_nama if idx in map_alamat]
+
+                    if len(irisan_idx) == 1:
+                        idx_tunggal = irisan_idx[0]
+                        status_akhir = "UNIK"
+                        sumber = "NAMA+ALAMAT"
+                        kandidat_akhir = [map_alamat[idx_tunggal]]
+                    elif len(irisan_idx) > 1:
+                        status_akhir = "AMBIGU"
+                        sumber = "NAMA+ALAMAT"
+                        kandidat_akhir = [map_alamat[idx] for idx in irisan_idx]
+                    else:
+                        status_akhir = "AMBIGU"
+                        sumber = "NAMA+ALAMAT"
+                        kandidat_akhir = gabung_kandidat_unik(
+                            hasil_nama["cands"], hasil_alamat["cands"]
+                        )
+                elif status_nama == "AMBIGU":
+                    status_akhir = "AMBIGU"
+                    sumber = "NAMA"
+                    kandidat_akhir = hasil_nama["cands"]
+                else:
+                    status_akhir = "AMBIGU"
+                    sumber = "ALAMAT"
+                    kandidat_akhir = hasil_alamat["cands"]
 
         elif status_nama == "UNIK" or status_alamat == "UNIK":
-
             status_akhir = "PERLU_REVIEW"
-
             if status_nama == "UNIK":
                 sumber = "NAMA"
                 kandidat_akhir = hasil_nama["cands"]
@@ -281,19 +323,12 @@ def buat_hasil_matching(df_ps):
             sumber = "NAMA+ALAMAT"
             kandidat_akhir = []
 
-        # 4. Periksa apakah kabupaten berada di luar cakupan DATA DESA.
         if status_akhir == "TIDAK_ADA":
-
-            semua_teks = (
-                row["nama_n"] + " " + row["alamat_n"]
-            )
-
+            semua_teks = row["nama_n"] + " " + row["alamat_n"]
             token_teks = set(bersih(semua_teks).split())
-
             if kabupaten_luar & token_teks:
                 status_akhir = "KAB_LUAR"
 
-        # 5. Simpan hasil kedua sumber dan keputusan akhir.
         hasil[i] = {
             "status": status_akhir,
             "sumber": sumber,
@@ -305,14 +340,13 @@ def buat_hasil_matching(df_ps):
     return hasil
 
 
-
 def bentuk_dataframe_hasil(df_ps, hasil, batch_id):
     """Menggabungkan hasil matching nama, alamat, dan keputusan akhir."""
-
     output = df_ps.copy()
     output = output.rename(columns={"id": "ps_desa_id"})
 
     matched_ids = []
+    candidate_ids_json = []
     match_status = []
     match_source = []
     match_score = []
@@ -335,7 +369,6 @@ def bentuk_dataframe_hasil(df_ps, hasil, batch_id):
 
     def ambil_detail(result):
         candidates = result.get("cands", [])
-
         matched_id = None
         score = None
         chars = None
@@ -343,7 +376,6 @@ def bentuk_dataframe_hasil(df_ps, hasil, batch_id):
 
         if candidates:
             best = candidates[0]
-
             score = int(best[0])
             chars = int(best[1])
 
@@ -360,7 +392,6 @@ def bentuk_dataframe_hasil(df_ps, hasil, batch_id):
     for i in df_ps.index:
         result = hasil[i]
 
-        # Hasil matching independen.
         nama = result["nama"]
         alamat = result["alamat"]
 
@@ -379,7 +410,6 @@ def bentuk_dataframe_hasil(df_ps, hasil, batch_id):
         alamat_chars.append(alamat_char)
         alamat_roles.append(alamat_role)
 
-        # Hasil akhir.
         status = result["status"]
         candidates = result.get("cands", [])
 
@@ -388,9 +418,15 @@ def bentuk_dataframe_hasil(df_ps, hasil, batch_id):
         chars = None
         role = None
 
+        # Ekstrak seluruh ID desa kandidat tanpa duplikat sambil menjaga urutan skor
+        daftar_desa_id = []
+        for cand in candidates:
+            did = int(D.loc[cand[2], "desa_id"])
+            if did not in daftar_desa_id:
+                daftar_desa_id.append(did)
+
         if candidates:
             best = candidates[0]
-
             score = int(best[0])
             chars = int(best[1])
             role = best[3]
@@ -399,6 +435,7 @@ def bentuk_dataframe_hasil(df_ps, hasil, batch_id):
                 matched_id = int(D.loc[best[2], "desa_id"])
 
         matched_ids.append(matched_id)
+        candidate_ids_json.append(json.dumps(daftar_desa_id))
         match_status.append(status)
         match_source.append(result.get("sumber"))
         match_score.append(score)
@@ -406,12 +443,13 @@ def bentuk_dataframe_hasil(df_ps, hasil, batch_id):
         match_role.append(role)
 
         verification_status.append(
-            "PENDING" 
-            if status in ("PERLU_REVIEW", "AMBIGU") 
+            "PENDING"
+            if status in ("PERLU_REVIEW", "AMBIGU")
             else "NOT_REQUIRED"
         )
 
     output["matched_desa_id"] = matched_ids
+    output["candidate_desa_ids"] = candidate_ids_json
     output["match_status"] = match_status
     output["match_source"] = match_source
     output["match_score"] = match_score
@@ -433,7 +471,6 @@ def bentuk_dataframe_hasil(df_ps, hasil, batch_id):
     output["verification_status"] = verification_status
     output["match_batch_id"] = batch_id
 
-    # Kolom yang akan diisi ketika admin melakukan verifikasi.
     output["verified_desa_id"] = None
     output["verified_by"] = None
     output["verified_at"] = None
@@ -443,164 +480,184 @@ def bentuk_dataframe_hasil(df_ps, hasil, batch_id):
 
 
 def simpan_hasil(df_hasil, engine):
-    """
+  """
     Menyimpan hasil melalui temporary staging table lalu upsert
-    berdasarkan ps_desa_id.
+    berdasarkan ps_desa_id tanpa merusak verifikasi admin yang sudah ada.
     """
-    kolom_target = [
-        "ps_desa_id",
-        "new_telda",
-        "order_id",
-        "ex_witel",
-        "witel",
-        "datel",
-        "sto",
-        "extern_order_id",
-        "jenis_psb",
-        "type_transaksi",
-        "status_resume",
-        "status_message",
-        "kcontact",
-        "order_date",
-        "ncli",
-        "ndem",
-        "speedy",
-        "pots",
-        "customer_name",
-        "no_hp",
-        "email",
-        "install_address",
-        "customer_address",
-        "package_name",
-        "schedule_labor",
-        "finish_labor",
-        "last_updated_date",
-        "type_layanan",
-        "channel",
-        "group_paket",
-        "amcrew",
-        "status_wo",
-        "status_task",
-        "addon",
-        "sn_nte",
-        "area",
-        "agensi",
-        "kode_sales",
-        "nama_sales",
-        "_source_file",
-        "_batch_id",
-        "_loaded_at",
-        "matched_desa_id",
-        "match_status",
-        "match_source",
-        "match_score",
-        "match_chars",
-        "match_role",
+  from io import StringIO
 
-        # Hasil matching berdasarkan nama
-        "nama_match_status",
-        "nama_matched_desa_id",
-        "nama_match_score",
-        "nama_match_chars",
-        "nama_match_role",
+  kolom_target = [
+      "ps_desa_id",
+      "new_telda",
+      "order_id",
+      "ex_witel",
+      "witel",
+      "datel",
+      "sto",
+      "extern_order_id",
+      "jenis_psb",
+      "type_transaksi",
+      "status_resume",
+      "status_message",
+      "kcontact",
+      "order_date",
+      "ncli",
+      "ndem",
+      "speedy",
+      "pots",
+      "customer_name",
+      "no_hp",
+      "email",
+      "install_address",
+      "customer_address",
+      "package_name",
+      "schedule_labor",
+      "finish_labor",
+      "last_updated_date",
+      "type_layanan",
+      "channel",
+      "group_paket",
+      "amcrew",
+      "status_wo",
+      "status_task",
+      "addon",
+      "sn_nte",
+      "area",
+      "agensi",
+      "kode_sales",
+      "nama_sales",
+      "_source_file",
+      "_batch_id",
+      "_loaded_at",
+      "matched_desa_id",
+      "candidate_desa_ids",
+      "match_status",
+      "match_source",
+      "match_score",
+      "match_chars",
+      "match_role",
+      "nama_match_status",
+      "nama_matched_desa_id",
+      "nama_match_score",
+      "nama_match_chars",
+      "nama_match_role",
+      "alamat_match_status",
+      "alamat_matched_desa_id",
+      "alamat_match_score",
+      "alamat_match_chars",
+      "alamat_match_role",
+      "verification_status",
+      "verified_desa_id",
+      "verified_by",
+      "verified_at",
+      "review_note",
+      "match_batch_id",
+  ]
 
-        # Hasil matching berdasarkan alamat
-        "alamat_match_status",
-        "alamat_matched_desa_id",
-        "alamat_match_score",
-        "alamat_match_chars",
-        "alamat_match_role",
+  df_simpan = df_hasil[kolom_target].copy()
 
-        # Verifikasi admin
-        "verification_status",
-        "verified_desa_id",
-        "verified_by",
-        "verified_at",
-        "review_note",
-
-        "match_batch_id",
-    ]
-
-    df_simpan = df_hasil[kolom_target].copy()
-
-    # NaN/NaT dikonversi menjadi None agar PostgreSQL menerima NULL.
-    df_simpan = df_simpan.astype(object).where(pd.notna(df_simpan), None)
-
-    kolom_sql = ", ".join(f'"{kolom}"' for kolom in kolom_target)
-    kolom_update = [
-        kolom for kolom in kolom_target
-        if kolom not in {
-            "ps_desa_id",
-            "verification_status",
-            "verified_desa_id",
-            "verified_by",
-            "verified_at",
-            "review_note",
-        }
-    ]
-    set_sql = ",\n                ".join(
-        f'"{kolom}" = EXCLUDED."{kolom}"'
-        for kolom in kolom_update
+  # Pastikan kolom integer nullable tidak berubah jadi float (misal 123.0) saat di-export ke CSV
+  kolom_int_nullable = [
+      "matched_desa_id",
+      "match_score",
+      "match_chars",
+      "nama_matched_desa_id",
+      "nama_match_score",
+      "nama_match_chars",
+      "alamat_matched_desa_id",
+      "alamat_match_score",
+      "alamat_match_chars",
+      "verified_desa_id",
+  ]
+  for col in kolom_int_nullable:
+    df_simpan[col] = pd.to_numeric(df_simpan[col], errors="coerce").astype(
+        "Int64"
     )
 
-    with engine.begin() as conn:
-        conn.execute(
-            text(
-                """
+  kolom_sql_select = ", ".join(
+      f'"{kolom}"::jsonb' if kolom == "candidate_desa_ids" else f'"{kolom}"'
+      for kolom in kolom_target
+  )
+  kolom_sql_insert = ", ".join(f'"{kolom}"' for kolom in kolom_target)
+
+  kolom_update = [
+      kolom
+      for kolom in kolom_target
+      if kolom
+      not in {
+          "ps_desa_id",
+          "verification_status",
+          "verified_desa_id",
+          "verified_by",
+          "verified_at",
+          "review_note",
+      }
+  ]
+  set_sql = ",\n                ".join(
+      f'"{kolom}" = EXCLUDED."{kolom}"' for kolom in kolom_update
+  )
+
+  with engine.begin() as conn:
+    conn.execute(text("""
                 CREATE TEMP TABLE stg_ps_desa_match
                 (LIKE silver.ps_desa_match INCLUDING DEFAULTS)
                 ON COMMIT DROP
-                """
-            )
-        )
+                """))
 
-        df_simpan.to_sql(
-            "stg_ps_desa_match",
-            con=conn,
-            if_exists="append",
-            index=False,
-            method="multi",
-            chunksize=500,
-        )
+    conn.execute(text("""
+                ALTER TABLE stg_ps_desa_match
+                ALTER COLUMN candidate_desa_ids TYPE TEXT
+                """))
 
-        conn.execute(
-            text(
-                f"""
-                INSERT INTO silver.ps_desa_match AS target ({kolom_sql})
-                SELECT {kolom_sql}
+    # Menggunakan PostgreSQL COPY versi psycopg3
+    buffer = StringIO()
+    df_simpan.to_csv(
+        buffer, sep="\t", header=False, index=False, na_rep="\\N"
+    )
+    buffer.seek(0)
+
+    raw_conn = conn.connection
+    with raw_conn.cursor() as cur:
+        with cur.copy(
+            f"COPY stg_ps_desa_match ({kolom_sql_insert}) FROM STDIN WITH"
+            " (FORMAT CSV, DELIMITER E'\\t', NULL '\\N')"
+        ) as copy:
+            copy.write(buffer.getvalue())
+
+    conn.execute(text(f"""
+                INSERT INTO silver.ps_desa_match AS target ({kolom_sql_insert})
+                SELECT {kolom_sql_select}
                 FROM stg_ps_desa_match
                 ON CONFLICT (ps_desa_id)
                 DO UPDATE SET
                     {set_sql},
                     "verification_status" = CASE
-                        WHEN target."verification_status" = 'VERIFIED'
+                        WHEN target."verification_status" IN ('VERIFIED', 'REJECTED')
                         THEN target."verification_status"
                         ELSE EXCLUDED."verification_status"
                     END,
                     "verified_desa_id" = CASE
-                        WHEN target."verification_status" = 'VERIFIED'
+                        WHEN target."verification_status" IN ('VERIFIED', 'REJECTED')
                         THEN target."verified_desa_id"
                         ELSE EXCLUDED."verified_desa_id"
                     END,
                     "verified_by" = CASE
-                        WHEN target."verification_status" = 'VERIFIED'
+                        WHEN target."verification_status" IN ('VERIFIED', 'REJECTED')
                         THEN target."verified_by"
                         ELSE EXCLUDED."verified_by"
                     END,
                     "verified_at" = CASE
-                        WHEN target."verification_status" = 'VERIFIED'
+                        WHEN target."verification_status" IN ('VERIFIED', 'REJECTED')
                         THEN target."verified_at"
                         ELSE EXCLUDED."verified_at"
                     END,
                     "review_note" = CASE
-                        WHEN target."verification_status" = 'VERIFIED'
+                        WHEN target."verification_status" IN ('VERIFIED', 'REJECTED')
                         THEN target."review_note"
                         ELSE EXCLUDED."review_note"
                     END,
                     "matched_at" = NOW()
-                """
-            )
-        )
+                """))
 
 
 def main():
@@ -610,14 +667,8 @@ def main():
     batch_id = str(uuid.uuid4())
 
     print("Membaca data Bronze...")
-    df_desa = pd.read_sql(
-        "SELECT * FROM bronze.desa_raw",
-        engine,
-    )
-    df_ps = pd.read_sql(
-        "SELECT * FROM bronze.ps_desa_raw",
-        engine,
-    )
+    df_desa = pd.read_sql("SELECT * FROM bronze.desa_raw", engine)
+    df_ps = pd.read_sql("SELECT * FROM bronze.ps_desa_raw", engine)
 
     if df_desa.empty:
         raise ValueError("bronze.desa_raw tidak memiliki data.")
@@ -628,11 +679,9 @@ def main():
     if df_ps["id"].duplicated().any():
         raise ValueError("Ditemukan ID duplikat pada bronze.ps_desa_raw.")
 
-    # Siapkan referensi desa dengan ID asli dari Bronze.
     D = siapkan_referensi_desa(df_desa)
     DES_INDEX = D.groupby("des_n").groups
 
-    # Siapkan teks pelanggan.
     df_ps["alamat_bersih"] = df_ps["customer_address"].map(bersih_alamat)
     df_ps["alamat_n"] = df_ps["alamat_bersih"].map(bersih)
     df_ps["nama_n"] = df_ps["customer_name"].map(bersih)
@@ -641,7 +690,6 @@ def main():
     print(f"DATA PS DESA terbaca: {len(df_ps)} baris.")
     print(f"Indeks nama desa: {len(DES_INDEX)} nama unik.")
 
-    # Jalankan algoritma matching yang sudah digunakan sebelumnya.
     hasil = buat_hasil_matching(df_ps)
 
     print("\nRingkasan hasil matching:")
@@ -651,30 +699,6 @@ def main():
     ).value_counts(dropna=False)
     print(ringkasan.to_string())
 
-    print("\nRingkasan matching berdasarkan nama:")
-    print(
-        pd.Series({
-            i: result["nama"]["status"]
-            for i, result in hasil.items()
-        }).value_counts(dropna=False).to_string()
-    )
-
-    print("\nRingkasan matching berdasarkan alamat:")
-    print(
-        pd.Series({
-            i: result["alamat"]["status"]
-            for i, result in hasil.items()
-        }).value_counts(dropna=False).to_string()
-    )
-
-    print("\nRingkasan sumber matching:")
-    sumber = pd.Series(
-        {i: result.get("sumber") for i, result in hasil.items()},
-        name="sumber",
-    ).value_counts(dropna=False)
-    print(sumber.to_string())
-
-    # Bentuk hasil lengkap dan validasi sebelum disimpan.
     df_hasil = bentuk_dataframe_hasil(df_ps, hasil, batch_id)
 
     jumlah_unik = int((df_hasil["match_status"] == "UNIK").sum())
@@ -692,27 +716,22 @@ def main():
             "Validasi gagal: ada hasil non-UNIK yang memiliki matched_desa_id."
         )
 
-    # Validasi status PERLU_REVIEW 
     jumlah_review = int(
-        df_hasil["match_status"].isin(
-            ["PERLU_REVIEW", "AMBIGU"]
-        ).sum()
+        df_hasil["match_status"].isin(["PERLU_REVIEW", "AMBIGU"]).sum()
     )
-
     jumlah_pending = int(
         (df_hasil["verification_status"] == "PENDING").sum()
     )
 
     if jumlah_review != jumlah_pending:
         raise ValueError(
-            "Validasi gagal: jumlah PERLU_REVIEW tidak sama"
+            "Validasi gagal: jumlah PERLU_REVIEW/AMBIGU tidak sama "
             "dengan jumlah verification_status PENDING."
         )
 
     print("\nMenyimpan hasil ke silver.ps_desa_match...")
     simpan_hasil(df_hasil, engine)
 
-    # Verifikasi hasil yang tersimpan untuk batch ini.
     verifikasi = pd.read_sql(
         text(
             """

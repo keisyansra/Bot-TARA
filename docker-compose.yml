@@ -36,6 +36,8 @@ services:
     environment:
       DATABASE_URL: postgresql://${DB_USER:-botuser}:${DB_PASSWORD:-botpass}@db:5432/${DB_NAME:-bot_telkom}
       BOT_TOKEN: ${BOT_TOKEN}
+      GSHEET_PS_DESA_URL: https://docs.google.com/spreadsheets/d/1dwKE4oQYEnrmWcjaHpv738XRsp2gFwWOSDqkqu-Zkfc/edit#gid=1053865321
+      GSHEET_PS_NOTARIS_URL: https://docs.google.com/spreadsheets/d/1dwKE4oQYEnrmWcjaHpv738XRsp2gFwWOSDqkqu-Zkfc/edit?pli=1&gid=1113220516#gid=1113220516
 
     ports:
       - "8000:8000"
@@ -70,6 +72,38 @@ services:
       - ./bot/tara_users.db:/app/bot/tara_users.db
 
     command: python bot/bot.py
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile.dashboard
+    container_name: bot_telkom_dashboard
+    restart: unless-stopped
+
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_started
+
+    environment:
+      DATABASE_URL: postgresql://${DB_USER:-botuser}:${DB_PASSWORD:-botpass}@db:5432/${DB_NAME:-bot_telkom}
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER:-botuser}
+      DB_PASSWORD: ${DB_PASSWORD:-botpass}
+      DB_NAME: ${DB_NAME:-bot_telkom}
+      FASTAPI_BASE_URL: http://api:8000
+      TARA_API_BASE_URL: http://api:8000
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+
+    ports:
+      - "8501:8501"
+
+    volumes:
+      - ./dashboard:/app/dashboard
+      - ./etl:/app/etl
 
 volumes:
   db_data:
