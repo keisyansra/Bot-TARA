@@ -7,7 +7,9 @@ import os
 import io
 import shutil
 import uuid
+import hmac
 import pandas as pd
+from fastapi import Depends, Header
 from telegram import Bot
 from pathlib import Path
 from typing import Optional
@@ -34,8 +36,28 @@ from etl.common.db import get_engine
 from etl.bronze.load_odp import load_odp_file
 from etl.bronze.load_cbase import load_cbase_file
 from etl.run_pipeline import main as run_pipeline
+from etl.gold.build_ps_notaris import main as build_ps_notaris
+from etl.bronze.load_desa import ingest_desa_source
+from etl.silver.match_desa_silver import main as run_silver_desa
+from etl.gold.build_ps_desa import main as run_gold_desa
+from etl.bronze.load_notaris import ingest_notaris_source
+from etl.silver.match_notaris_silver import main as run_silver_notaris
 
 router = APIRouter()
+class PSDesaVerificationRequest(BaseModel):
+    verified_desa_id: int
+    verified_by: str
+    review_note: Optional[str] = None
+
+class PSDesaCancellationRequest(BaseModel):
+    cancelled_by: str
+    reason: str
+
+class SyncSheetRequest(BaseModel):
+    sheet_url: Optional[str] = None
+    gid: Optional[str] = None
+    triggered_by: Optional[str] = "Administrator"
+
 engine = get_engine()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
@@ -2495,42 +2517,42 @@ def get_admin_activity(
         "data": [dict(row) for row in rows],
     }
 
-# ============================================================
-# READ-ONLY: RIWAYAT AKTIVITAS ADMIN
-# ============================================================
+# # ============================================================
+# # READ-ONLY: RIWAYAT AKTIVITAS ADMIN
+# # ============================================================
 
-@router.get("/activity")
-def get_activity(limit: int = 100):
-    init_activity_log_table()
+# @router.get("/activity")
+# def get_activity(limit: int = 100):
+#     init_activity_log_table()
 
-    limit = max(1, min(limit, 200))
+#     limit = max(1, min(limit, 200))
 
-    with engine.connect() as conn:
-        rows = conn.execute(
-            text("""
-                SELECT
-                    id,
-                    admin_id,
-                    admin_name,
-                    action,
-                    target_type,
-                    target_id,
-                    detail,
-                    status,
-                    created_at
-                FROM admin_activity_logs
-                ORDER BY created_at DESC
-                LIMIT :limit
-            """),
-            {
-                "limit": limit,
-            },
-        ).mappings().all()
+#     with engine.connect() as conn:
+#         rows = conn.execute(
+#             text("""
+#                 SELECT
+#                     id,
+#                     admin_id,
+#                     admin_name,
+#                     action,
+#                     target_type,
+#                     target_id,
+#                     detail,
+#                     status,
+#                     created_at
+#                 FROM admin_activity_logs
+#                 ORDER BY created_at DESC
+#                 LIMIT :limit
+#             """),
+#             {
+#                 "limit": limit,
+#             },
+#         ).mappings().all()
 
-    return {
-        "status": "success",
-        "data": [dict(row) for row in rows],
-    }
+#     return {
+#         "status": "success",
+#         "data": [dict(row) for row in rows],
+#     }
 
 # ============================================================
 # PREVIEW CBASE - DASHBOARD ADMIN
@@ -3034,3 +3056,886 @@ def get_activity_summary():
                 f"riwayat aktivitas: {str(exc)}"
             ),
         )
+
+
+# ==========================================================
+# PS DESA VERIFICATION
+# ==========================================================
+
+@router.get("/ps-desa/reviews")
+def get_ps_desa_reviews():
+    """Mengambil data PS DESA yang membutuhkan verifikasi beserta kandidat desanya."""
+
+    query = text("""
+        SELECT
+            p.ps_desa_id,
+            p.customer_name,
+            p.customer_address,
+            p.match_status,
+            p.matched_desa_id,
+            p.candidate_desa_ids,
+            p.match_source,
+            p.verification_status,
+            p.verified_desa_id,
+            p.verified_by,
+            p.verified_at,
+            p.review_note,
+            COALESCE(
+                (
+                    SELECT json_agg(
+                        json_build_object(
+                            'id', d.id,
+                            'desa_kelurahan', d.desa_kelurahan,
+                            'kecamatan', d.kecamatan,
+                            'kabupaten_kota', d.kabupaten_kota
+                        )
+                        ORDER BY d.kabupaten_kota, d.kecamatan, d.desa_kelurahan
+                    )
+                    FROM bronze.desa_raw d
+                    WHERE d.id IN (
+                        SELECT (jsonb_array_elements_text(COALESCE(p.candidate_desa_ids, '[]'::jsonb)))::bigint
+                    )
+                ),
+                '[]'::json
+            ) AS candidate_desas
+        FROM silver.ps_desa_match p
+        WHERE p.match_status IN ('PERLU_REVIEW', 'AMBIGU')
+          AND p.verification_status IS DISTINCT FROM 'VERIFIED'
+        ORDER BY p.ps_desa_id ASC
+    """)
+
+    with engine.connect() as conn:
+        result = conn.execute(query)
+        rows = [dict(row) for row in result.mappings().all()]
+
+    return {
+        "total": len(rows),
+        "data": rows
+    }
+
+@router.get("/ps-desa/desa-search")
+def search_desa(q: str):
+    """Mencari desa berdasarkan nama, kecamatan, atau kabupaten."""
+
+    keyword = q.strip()
+
+    if len(keyword) < 2:
+        return {"total": 0, "data": []}
+
+    query = text("""
+        SELECT
+            id,
+            desa_kelurahan,
+            kecamatan,
+            kabupaten_kota
+        FROM bronze.desa_raw
+        WHERE
+            desa_kelurahan ILIKE :keyword
+            OR kecamatan ILIKE :keyword
+            OR kabupaten_kota ILIKE :keyword
+        ORDER BY
+            kabupaten_kota,
+            kecamatan,
+            desa_kelurahan
+        LIMIT 30
+    """)
+
+    with engine.connect() as conn:
+        result = conn.execute(
+            query,
+            {"keyword": f"%{keyword}%"}
+        )
+
+        rows = [dict(row) for row in result.mappings().all()]
+
+    return {
+        "total": len(rows),
+        "data": rows
+    }
+
+
+@router.post("/ps-desa/{ps_desa_id}/verify")
+def verify_ps_desa(
+    ps_desa_id: int,
+    payload: PSDesaVerificationRequest
+):
+    """Menyimpan hasil verifikasi admin sekaligus audit log."""
+
+    verified_by = payload.verified_by.strip()
+
+    if not verified_by:
+        raise HTTPException(
+            status_code=400,
+            detail="Identitas admin tidak boleh kosong."
+        )
+
+    with engine.begin() as conn:
+        desa = conn.execute(
+            text("""
+                SELECT id
+                FROM bronze.desa_raw
+                WHERE id = :desa_id
+            """),
+            {"desa_id": payload.verified_desa_id}
+        ).first()
+
+        if not desa:
+            raise HTTPException(
+                status_code=404,
+                detail="Desa yang dipilih tidak ditemukan."
+            )
+
+        ps_data = conn.execute(
+            text("""
+                SELECT
+                    ps_desa_id,
+                    match_status,
+                    verification_status
+                FROM silver.ps_desa_match
+                WHERE ps_desa_id = :ps_desa_id
+                FOR UPDATE
+            """),
+            {"ps_desa_id": ps_desa_id}
+        ).mappings().first()
+
+        if not ps_data:
+            raise HTTPException(
+                status_code=404,
+                detail="Data PS DESA tidak ditemukan."
+            )
+
+        if ps_data["match_status"] not in ("PERLU_REVIEW", "AMBIGU"):
+            raise HTTPException(
+                status_code=400,
+                detail="Data ini tidak termasuk kategori yang perlu verifikasi."
+            )
+
+        conn.execute(
+            text("""
+                UPDATE silver.ps_desa_match
+                SET
+                    verified_desa_id = :desa_id,
+                    verification_status = 'VERIFIED',
+                    verified_by = :verified_by,
+                    verified_at = NOW(),
+                    review_note = :review_note
+                WHERE ps_desa_id = :ps_desa_id
+            """),
+            {
+                "desa_id": payload.verified_desa_id,
+                "verified_by": verified_by,
+                "review_note": payload.review_note,
+                "ps_desa_id": ps_desa_id
+            }
+        )
+
+        # Audit dicatat dalam transaksi yang sama dengan UPDATE Silver.
+        conn.execute(
+            text("""
+                INSERT INTO silver.ps_desa_verification_audit (
+                    ps_desa_id,
+                    action,
+                    desa_id,
+                    acted_by,
+                    note
+                )
+                VALUES (
+                    :ps_desa_id,
+                    'VERIFIED',
+                    :desa_id,
+                    :acted_by,
+                    :note
+                )
+            """),
+            {
+                "ps_desa_id": ps_desa_id,
+                "desa_id": payload.verified_desa_id,
+                "acted_by": verified_by,
+                "note": payload.review_note,
+            }
+        )
+
+    return {
+        "success": True,
+        "message": "Verifikasi PS DESA berhasil disimpan.",
+        "ps_desa_id": ps_desa_id,
+        "verified_desa_id": payload.verified_desa_id,
+        "verified_by": verified_by
+    }
+
+
+@router.get("/ps-desa/verified")
+def get_verified_ps_desa():
+    """Mengambil daftar PS DESA yang sudah diverifikasi admin."""
+
+    query = text("""
+        SELECT
+            ps.ps_desa_id,
+            ps.customer_name,
+            ps.customer_address,
+            ps.verified_desa_id,
+            desa.desa_kelurahan,
+            desa.kecamatan,
+            desa.kabupaten_kota,
+            ps.verified_by,
+            ps.verified_at,
+            ps.review_note
+        FROM silver.ps_desa_match AS ps
+        LEFT JOIN bronze.desa_raw AS desa
+            ON desa.id = ps.verified_desa_id
+        WHERE ps.verification_status = 'VERIFIED'
+          AND ps.match_status IN ('PERLU_REVIEW', 'AMBIGU')
+        ORDER BY ps.verified_at DESC NULLS LAST, ps.ps_desa_id ASC
+    """)
+
+    with engine.connect() as conn:
+        rows = [
+            dict(row)
+            for row in conn.execute(query).mappings().all()
+        ]
+
+    return {
+        "total": len(rows),
+        "data": rows
+    }
+
+
+@router.post("/ps-desa/{ps_desa_id}/cancel")
+def cancel_ps_desa_verification(
+    ps_desa_id: int,
+    payload: PSDesaCancellationRequest
+):
+    """Membatalkan verifikasi aktif tanpa menghapus audit history."""
+
+    cancelled_by = payload.cancelled_by.strip()
+    reason = payload.reason.strip()
+
+    if not cancelled_by:
+        raise HTTPException(
+            status_code=400,
+            detail="Identitas admin tidak boleh kosong."
+        )
+
+    if not reason:
+        raise HTTPException(
+            status_code=400,
+            detail="Alasan pembatalan wajib diisi."
+        )
+
+    with engine.begin() as conn:
+        ps_data = conn.execute(
+            text("""
+                SELECT
+                    ps_desa_id,
+                    match_status,
+                    verification_status,
+                    verified_desa_id
+                FROM silver.ps_desa_match
+                WHERE ps_desa_id = :ps_desa_id
+                FOR UPDATE
+            """),
+            {"ps_desa_id": ps_desa_id}
+        ).mappings().first()
+
+        if not ps_data:
+            raise HTTPException(
+                status_code=404,
+                detail="Data PS DESA tidak ditemukan."
+            )
+
+        if ps_data["match_status"] not in ("PERLU_REVIEW", "AMBIGU"):
+            raise HTTPException(
+                status_code=400,
+                detail="Pembatalan hanya berlaku untuk data PERLU_REVIEW atau AMBIGU."
+            )
+
+        if ps_data["verification_status"] != "VERIFIED":
+            raise HTTPException(
+                status_code=400,
+                detail="Data ini belum memiliki verifikasi aktif."
+            )
+
+        # Simpan histori pembatalan sebelum mengosongkan kolom verifikasi.
+        conn.execute(
+            text("""
+                INSERT INTO silver.ps_desa_verification_audit (
+                    ps_desa_id,
+                    action,
+                    desa_id,
+                    acted_by,
+                    note
+                )
+                VALUES (
+                    :ps_desa_id,
+                    'CANCELLED',
+                    :desa_id,
+                    :acted_by,
+                    :note
+                )
+            """),
+            {
+                "ps_desa_id": ps_desa_id,
+                "desa_id": ps_data["verified_desa_id"],
+                "acted_by": cancelled_by,
+                "note": reason,
+            }
+        )
+
+        conn.execute(
+            text("""
+                UPDATE silver.ps_desa_match
+                SET
+                    verification_status = 'PENDING',
+                    verified_desa_id = NULL,
+                    verified_by = NULL,
+                    verified_at = NULL,
+                    review_note = NULL
+                WHERE ps_desa_id = :ps_desa_id
+            """),
+            {"ps_desa_id": ps_desa_id}
+        )
+
+    return {
+        "success": True,
+        "message": "Verifikasi PS DESA berhasil dibatalkan.",
+        "ps_desa_id": ps_desa_id,
+        "cancelled_by": cancelled_by
+    }
+
+# ==========================================================
+# PS NOTARIS VERIFICATION
+# ==========================================================
+
+class PSNotarisVerificationRequest(BaseModel):
+    verified_notaris_id: int
+    verified_by: str
+    review_note: Optional[str] = None
+
+
+class PSNotarisCancellationRequest(BaseModel):
+    cancelled_by: str
+    reason: str
+
+
+def _init_notaris_audit_table():
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS silver.ps_notaris_verification_audit (
+                audit_id BIGSERIAL PRIMARY KEY,
+                ps_notaris_id BIGINT NOT NULL,
+                action TEXT NOT NULL,
+                notaris_id BIGINT,
+                acted_by TEXT NOT NULL,
+                note TEXT,
+                acted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """))
+
+
+@router.get("/ps-notaris/reviews")
+def get_ps_notaris_reviews():
+    """Mengambil data PS NOTARIS yang membutuhkan verifikasi beserta kandidat kantor notarisnya."""
+
+    query = text("""
+        SELECT
+            p.ps_notaris_id,
+            p.new_telda,
+            p.customer_name,
+            COALESCE(NULLIF(TRIM(p.install_address), '-'), p.customer_address, '-') AS customer_address,
+            p.package_name,
+            p.order_date,
+            p.match_status,
+            p.matched_notaris_id,
+            p.candidate_notaris_ids,
+            p.match_source,
+            p.nama_score,
+            p.alamat_score,
+            p.total_score,
+            p.verification_status,
+            p.verified_notaris_id,
+            p.verified_by,
+            p.verified_at,
+            p.review_note,
+            COALESCE(
+                (
+                    SELECT json_agg(
+                        json_build_object(
+                            'notaris_id', n.notaris_id,
+                            'nama_bisnis', n.nama_bisnis,
+                            'alamat_lengkap', n.alamat_lengkap,
+                            'new_telda', n.new_telda,
+                            'odp_name', n.odp_name
+                        )
+                        ORDER BY n.new_telda, n.nama_bisnis
+                    )
+                    FROM bronze.notaris_raw n
+                    WHERE n.notaris_id IN (
+                        SELECT (jsonb_array_elements_text(COALESCE(p.candidate_notaris_ids, '[]'::jsonb)))::bigint
+                    )
+                ),
+                '[]'::json
+            ) AS candidate_notaris
+        FROM silver.ps_notaris_match p
+        WHERE p.match_status IN ('PERLU_REVIEW', 'AMBIGU')
+          AND COALESCE(p.verification_status, 'PENDING') IS DISTINCT FROM 'VERIFIED'
+        ORDER BY p.ps_notaris_id ASC
+    """)
+
+    with engine.connect() as conn:
+        rows = [dict(row) for row in conn.execute(query).mappings().all()]
+
+    return {
+        "total": len(rows),
+        "data": rows,
+    }
+
+@router.get("/ps-notaris/notaris-search")
+def search_master_notaris(q: str):
+    """Mencari master notaris berdasarkan nama bisnis, alamat, atau telda."""
+
+    keyword = q.strip()
+    if len(keyword) < 2:
+        return {"total": 0, "data": []}
+
+    query = text("""
+        SELECT
+            notaris_id,
+            nama_bisnis,
+            alamat_lengkap,
+            new_telda,
+            odp_name
+        FROM bronze.notaris_raw
+        WHERE nama_bisnis ILIKE :keyword
+           OR alamat_lengkap ILIKE :keyword
+           OR COALESCE(new_telda, '') ILIKE :keyword
+        ORDER BY new_telda, nama_bisnis
+        LIMIT 30
+    """)
+
+    with engine.connect() as conn:
+        rows = [
+            dict(row)
+            for row in conn.execute(query, {"keyword": f"%{keyword}%"}).mappings().all()
+        ]
+
+    return {
+        "total": len(rows),
+        "data": rows,
+    }
+
+
+@router.post("/ps-notaris/{ps_notaris_id}/verify")
+def verify_ps_notaris(
+    ps_notaris_id: int,
+    payload: PSNotarisVerificationRequest,
+):
+    """Menyimpan hasil verifikasi admin, mencatat audit, dan menyinkronkan Gold otomatis."""
+
+    verified_by = payload.verified_by.strip()
+    if not verified_by:
+        raise HTTPException(
+            status_code=400,
+            detail="Identitas admin tidak boleh kosong.",
+        )
+
+    _init_notaris_audit_table()
+
+    with engine.begin() as conn:
+        notaris = conn.execute(
+            text("""
+                SELECT notaris_id, nama_bisnis
+                FROM bronze.notaris_raw
+                WHERE notaris_id = :notaris_id
+            """),
+            {"notaris_id": payload.verified_notaris_id},
+        ).mappings().first()
+
+        if not notaris:
+            raise HTTPException(
+                status_code=404,
+                detail="Kantor Notaris yang dipilih tidak ditemukan.",
+            )
+
+        ps_data = conn.execute(
+            text("""
+                SELECT ps_notaris_id, customer_name, match_status
+                FROM silver.ps_notaris_match
+                WHERE ps_notaris_id = :ps_notaris_id
+                FOR UPDATE
+            """),
+            {"ps_notaris_id": ps_notaris_id},
+        ).mappings().first()
+
+        if not ps_data:
+            raise HTTPException(
+                status_code=404,
+                detail="Data PS NOTARIS tidak ditemukan.",
+            )
+
+        if ps_data["match_status"] not in ("PERLU_REVIEW", "AMBIGU"):
+            raise HTTPException(
+                status_code=400,
+                detail="Data ini tidak termasuk kategori yang perlu verifikasi.",
+            )
+
+        conn.execute(
+            text("""
+                UPDATE silver.ps_notaris_match
+                SET
+                    verified_notaris_id = :notaris_id,
+                    verification_status = 'VERIFIED',
+                    verified_by = :verified_by,
+                    verified_at = NOW(),
+                    review_note = :review_note
+                WHERE ps_notaris_id = :ps_notaris_id
+            """),
+            {
+                "notaris_id": payload.verified_notaris_id,
+                "verified_by": verified_by,
+                "review_note": payload.review_note,
+                "ps_notaris_id": ps_notaris_id,
+            },
+        )
+
+        conn.execute(
+            text("""
+                INSERT INTO silver.ps_notaris_verification_audit (
+                    ps_notaris_id,
+                    action,
+                    notaris_id,
+                    acted_by,
+                    note
+                )
+                VALUES (
+                    :ps_notaris_id,
+                    'VERIFIED',
+                    :notaris_id,
+                    :acted_by,
+                    :note
+                )
+            """),
+            {
+                "ps_notaris_id": ps_notaris_id,
+                "notaris_id": payload.verified_notaris_id,
+                "acted_by": verified_by,
+                "note": payload.review_note,
+            },
+        )
+
+    # Sinkronkan otomatis ke gold.ps_notaris_final agar Bot Telegram langsung ter-update
+    build_ps_notaris()
+
+    try:
+        log_admin_activity(
+            action="Verifikasi PS NOTARIS",
+            admin_name=verified_by,
+            target_type="ps_notaris",
+            target_id=str(ps_notaris_id),
+            detail=(
+                f"Memverifikasi PS Notaris '{ps_data['customer_name']}' "
+                f"ke '{notaris['nama_bisnis']}' (ID {payload.verified_notaris_id})."
+            ),
+            status="success",
+        )
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "message": "Verifikasi PS NOTARIS berhasil disimpan dan Gold telah disinkronkan.",
+        "ps_notaris_id": ps_notaris_id,
+        "verified_notaris_id": payload.verified_notaris_id,
+        "verified_by": verified_by,
+    }
+
+
+@router.get("/ps-notaris/verified")
+def get_verified_ps_notaris():
+    """Mengambil daftar PS NOTARIS yang sudah diverifikasi admin."""
+
+    query = text("""
+        SELECT
+            ps.ps_notaris_id,
+            ps.new_telda,
+            ps.customer_name,
+            COALESCE(NULLIF(TRIM(ps.install_address), '-'), ps.customer_address, '-') AS customer_address,
+            ps.verified_notaris_id,
+            n.nama_bisnis,
+            n.alamat_lengkap AS notaris_address,
+            n.new_telda AS notaris_telda,
+            ps.verified_by,
+            ps.verified_at,
+            ps.review_note
+        FROM silver.ps_notaris_match AS ps
+        LEFT JOIN bronze.notaris_raw AS n
+            ON n.notaris_id = ps.verified_notaris_id
+        WHERE ps.verification_status = 'VERIFIED'
+          AND ps.match_status IN ('PERLU_REVIEW', 'AMBIGU')
+        ORDER BY ps.verified_at DESC NULLS LAST, ps.ps_notaris_id ASC
+    """)
+
+    with engine.connect() as conn:
+        rows = [dict(row) for row in conn.execute(query).mappings().all()]
+
+    return {
+        "total": len(rows),
+        "data": rows,
+    }
+
+
+@router.post("/ps-notaris/{ps_notaris_id}/cancel")
+def cancel_ps_notaris_verification(
+    ps_notaris_id: int,
+    payload: PSNotarisCancellationRequest,
+):
+    """Membatalkan verifikasi aktif, mencatat audit, dan menyinkronkan Gold otomatis."""
+
+    cancelled_by = payload.cancelled_by.strip()
+    reason = payload.reason.strip()
+
+    if not cancelled_by:
+        raise HTTPException(
+            status_code=400,
+            detail="Identitas admin tidak boleh kosong.",
+        )
+
+    if not reason:
+        raise HTTPException(
+            status_code=400,
+            detail="Alasan pembatalan wajib diisi.",
+        )
+
+    _init_notaris_audit_table()
+
+    with engine.begin() as conn:
+        ps_data = conn.execute(
+            text("""
+                SELECT
+                    ps_notaris_id,
+                    customer_name,
+                    match_status,
+                    verification_status,
+                    verified_notaris_id
+                FROM silver.ps_notaris_match
+                WHERE ps_notaris_id = :ps_notaris_id
+                FOR UPDATE
+            """),
+            {"ps_notaris_id": ps_notaris_id},
+        ).mappings().first()
+
+        if not ps_data:
+            raise HTTPException(
+                status_code=404,
+                detail="Data PS NOTARIS tidak ditemukan.",
+            )
+
+        if ps_data["match_status"] not in ("PERLU_REVIEW", "AMBIGU"):
+            raise HTTPException(
+                status_code=400,
+                detail="Pembatalan hanya berlaku untuk data PERLU_REVIEW atau AMBIGU.",
+            )
+
+        if ps_data["verification_status"] != "VERIFIED":
+            raise HTTPException(
+                status_code=400,
+                detail="Data ini belum memiliki verifikasi aktif.",
+            )
+
+        conn.execute(
+            text("""
+                INSERT INTO silver.ps_notaris_verification_audit (
+                    ps_notaris_id,
+                    action,
+                    notaris_id,
+                    acted_by,
+                    note
+                )
+                VALUES (
+                    :ps_notaris_id,
+                    'CANCELLED',
+                    :notaris_id,
+                    :acted_by,
+                    :note
+                )
+            """),
+            {
+                "ps_notaris_id": ps_notaris_id,
+                "notaris_id": ps_data["verified_notaris_id"],
+                "acted_by": cancelled_by,
+                "note": reason,
+            },
+        )
+
+        conn.execute(
+            text("""
+                UPDATE silver.ps_notaris_match
+                SET
+                    verification_status = 'PENDING',
+                    verified_notaris_id = NULL,
+                    verified_by = NULL,
+                    verified_at = NULL,
+                    review_note = NULL
+                WHERE ps_notaris_id = :ps_notaris_id
+            """),
+            {"ps_notaris_id": ps_notaris_id},
+        )
+
+    build_ps_notaris()
+
+    try:
+        log_admin_activity(
+            action="Membatalkan Verifikasi PS NOTARIS",
+            admin_name=cancelled_by,
+            target_type="ps_notaris",
+            target_id=str(ps_notaris_id),
+            detail=f"Membatalkan verifikasi PS Notaris '{ps_data['customer_name']}'. Alasan: {reason}",
+            status="success",
+        )
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "message": "Verifikasi PS NOTARIS berhasil dibatalkan.",
+        "ps_notaris_id": ps_notaris_id,
+        "cancelled_by": cancelled_by,
+    }
+
+@router.post("/ps-desa/sync-sheet")
+def sync_ps_desa_from_sheet(payload: SyncSheetRequest):
+    """Menarik pembaruan DATA PS DESA dari Google Sheets lalu menjalankan Bronze -> Silver -> Gold."""
+    sheet_url = (payload.sheet_url or os.getenv("GSHEET_PS_DESA_URL") or "").strip()
+    if not sheet_url:
+        raise HTTPException(
+            status_code=400,
+            detail="URL Google Sheets PS Desa belum diisi dan GSHEET_PS_DESA_URL belum diatur di .env.",
+        )
+
+    try:
+        bronze_res = ingest_desa_source(
+            source=sheet_url,
+            source_name="GoogleSheets_PS_Desa",
+            is_gsheet=True,
+            gid=payload.gid,
+        )
+        run_silver_desa()
+        run_gold_desa()
+    except Exception as exc:
+      import traceback
+
+      traceback.print_exc()
+      raise HTTPException(
+          status_code=500, detail=f"Gagal sync Google Sheets PS Desa: {exc}"
+      )
+    
+    return {
+        "message": "Sinkronisasi Google Sheets PS Desa selesai (Bronze -> Silver -> Gold).",
+        "detail": bronze_res,
+    }
+
+
+
+@router.post("/ps-desa/import")
+async def import_ps_desa_file(
+    file: UploadFile = File(...),
+    uploaded_by: str = Form("Administrator"),
+):
+    """Mengimpor file Excel (.xlsx) atau CSV DATA PS DESA lalu menjalankan Bronze -> Silver -> Gold."""
+    filename = file.filename or "upload_ps_desa.xlsx"
+    if not filename.lower().endswith((".xlsx", ".xls", ".csv")):
+        raise HTTPException(status_code=400, detail="Format file harus .xlsx, .xls, atau .csv.")
+
+    try:
+        content = await file.read()
+        bronze_res = ingest_desa_source(
+            source=content,
+            source_name=filename,
+            is_gsheet=False,
+        )
+        run_silver_desa()
+        run_gold_desa()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Gagal import file PS Desa: {exc}")
+
+    return {
+        "message": f"Import '{filename}' berhasil diproses (Bronze -> Silver -> Gold).",
+        "detail": bronze_res,
+    }
+
+@router.post("/ps-notaris/sync-sheet")
+def sync_ps_notaris_from_sheet(payload: SyncSheetRequest):
+  """Menarik pembaruan DATA PS NOTARIS dari Google Sheets lalu menjalankan Bronze -> Silver -> Gold."""
+  sheet_url = (
+      payload.sheet_url or os.getenv("GSHEET_PS_NOTARIS_URL") or ""
+  ).strip()
+  if not sheet_url:
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "URL Google Sheets PS Notaris belum diisi dan GSHEET_PS_NOTARIS_URL"
+            " belum diatur di .env."
+        ),
+    )
+
+  try:
+    bronze_res = ingest_notaris_source(
+        source=sheet_url,
+        source_name="GoogleSheets_PS_Notaris",
+        is_gsheet=True,
+        gid=payload.gid,
+    )
+    run_silver_notaris()
+    build_ps_notaris()
+  except Exception as exc:
+    import traceback
+
+    traceback.print_exc()
+    raise HTTPException(
+        status_code=500,
+        detail=f"Gagal sync Google Sheets PS Notaris: {exc}",
+    )
+
+  return {
+      "message": (
+          "Sinkronisasi Google Sheets PS Notaris selesai (Bronze -> Silver ->"
+          " Gold)."
+      ),
+      "detail": bronze_res,
+  }
+
+
+@router.post("/ps-notaris/import")
+async def import_ps_notaris_file(
+    file: UploadFile = File(...),
+    uploaded_by: str = Form("Administrator"),
+):
+  """Mengimpor file Excel (.xlsx) atau CSV DATA PS NOTARIS lalu menjalankan Bronze -> Silver -> Gold."""
+  filename = file.filename or "upload_ps_notaris.xlsx"
+  if not filename.lower().endswith((".xlsx", ".xls", ".csv")):
+    raise HTTPException(
+        status_code=400, detail="Format file harus .xlsx, .xls, atau .csv."
+    )
+
+  try:
+    content = await file.read()
+    bronze_res = ingest_notaris_source(
+        source=content,
+        source_name=filename,
+        is_gsheet=False,
+    )
+    run_silver_notaris()
+    build_ps_notaris()
+  except Exception as exc:
+    import traceback
+
+    traceback.print_exc()
+    raise HTTPException(
+        status_code=500, detail=f"Gagal import file PS Notaris: {exc}"
+    )
+
+  return {
+      "message": (
+          f"Import '{filename}' berhasil diproses (Bronze -> Silver -> Gold)."
+      ),
+      "detail": bronze_res,
+  }

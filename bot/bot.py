@@ -47,6 +47,24 @@ from handlers.flow2_handler import (
     handle_flow2_category_city,
 )
 
+from handlers.flow3_handler import (
+    handle_flow3_menu,
+    handle_flow3_options,
+    handle_flow3_location_search,
+    handle_flow3_name_search,
+    handle_flow3_back_menu,
+    handle_flow3_pagination,
+)
+
+from handlers.flow4_handler import (
+    handle_flow4_menu,
+    handle_flow4_options,
+    handle_flow4_notaris_search,
+    handle_flow4_customer_search,
+    handle_flow4_back_menu,
+    handle_flow4_pagination,
+)
+
 from services.external_api import reverse_location
 from services.db_service import get_nearby_odps_from_fastapi
 
@@ -107,6 +125,34 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif active_flow == "flow2":
         await handle_prospect_text_search(update, context)
+
+    elif active_flow == "flow3":
+        search_mode = context.user_data.get("flow3_search_mode")
+
+        if search_mode == "location":
+            await handle_flow3_location_search(update, context)
+
+        elif search_mode == "name":
+            await handle_flow3_name_search(update, context)
+
+        else:
+            await update.message.reply_text(
+                "Silahkan pilih metode pencarian DATA DESA terlebih dahulu."
+            )
+
+    elif active_flow == "flow4":
+        search_mode = context.user_data.get("flow4_search_mode")
+
+        if search_mode == "notaris":
+            await handle_flow4_notaris_search(update, context)
+
+        elif search_mode == "customer":
+            await handle_flow4_customer_search(update, context)
+
+        else:
+            await update.message.reply_text(
+                "Silakan pilih metode pencarian DATA NOTARIS terlebih dahulu."
+            )
 
     else:
         await update.message.reply_text(
@@ -250,6 +296,70 @@ def main():
         CallbackQueryHandler(
             handle_reset_visited,
             pattern=r"^flow2_reset_visited$"
+        )
+    )
+
+    # =========================
+    # FLOW 3 - DATA DESA
+    # =========================
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_menu,
+            pattern=r"^menu_flow3$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_options,
+            pattern=r"^flow3_(by_location|by_name)$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_back_menu,
+            pattern=r"^flow3_back_menu$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow3_pagination,
+            pattern=r"^flow3_(loc|name)_page_\d+$"
+        )
+    )
+
+    # =========================
+    # FLOW 4 - DATA NOTARIS
+    # =========================
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow4_menu,
+            pattern=r"^menu_flow4$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow4_options,
+            pattern=r"^flow4_(by_notaris|by_customer)$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow4_back_menu,
+            pattern=r"^flow4_back_menu$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_flow4_pagination,
+            pattern=r"^flow4_(notaris|cust)_page_\d+$"
         )
     )
 

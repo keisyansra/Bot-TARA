@@ -13,3 +13,4 @@ sqlalchemy
 psycopg2-binary
 playwright
 python-multipart
+psycopg[binary]

@@ -525,7 +525,7 @@ def render_upload_view():
         if st.button(
             "🔎 Periksa File",
             use_container_width=True,
-            disabled=upload_file is None,
+            # disabled=upload_file is None,
         ):
 
             with st.spinner(

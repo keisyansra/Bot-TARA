@@ -91,6 +91,83 @@ CREATE TABLE IF NOT EXISTS bronze.cbase_raw (
 );
 COMMENT ON TABLE bronze.cbase_raw IS 'Raw CBASE export, 1 file utuh jatim barat, apa adanya';
 
+-- Raw DATA DESA dari spreadsheet bulanan
+CREATE TABLE IF NOT EXISTS bronze.desa_raw (
+    id BIGSERIAL PRIMARY KEY,
+    kabupaten_kota TEXT,
+    kecamatan TEXT,
+    desa_kelurahan TEXT,
+    economic_tier TEXT,
+    recommended_product TEXT,
+    estimated_alpro_in_area_port TEXT,
+    alamat TEXT,
+    no_telp TEXT,
+    alpro_availability_est_odp_terdekat TEXT,
+    alpro TEXT,
+    odp TEXT,
+    status_berlangganan TEXT,
+    sto TEXT,
+    new_telda TEXT,
+    status TEXT,
+    no_sc TEXT,
+    ndem TEXT,
+    nama_pelanggan TEXT,
+    sto_pelanggan TEXT,
+    kolom_tambahan TEXT,
+    cek_telda TEXT,
+    _source_file TEXT,
+    _batch_id TEXT NOT NULL,
+    _loaded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+COMMENT ON TABLE bronze.desa_raw IS 'Raw DATA DESA dari spreadsheet bulanan';
+
+-- Raw DATA PS DESA dari spreadsheet bulanan
+CREATE TABLE IF NOT EXISTS bronze.ps_desa_raw (
+    id BIGSERIAL PRIMARY KEY,
+    new_telda TEXT,
+    order_id TEXT,
+    ex_witel TEXT,
+    witel TEXT,
+    datel TEXT,
+    sto TEXT,
+    extern_order_id TEXT,
+    jenis_psb TEXT,
+    type_transaksi TEXT,
+    status_resume TEXT,
+    status_message TEXT,
+    kcontact TEXT,
+    order_date TEXT,
+    ncli TEXT,
+    ndem TEXT,
+    speedy TEXT,
+    pots TEXT,
+    customer_name TEXT,
+    no_hp TEXT,
+    email TEXT,
+    install_address TEXT,
+    customer_address TEXT,
+    package_name TEXT,
+    schedule_labor TEXT,
+    finish_labor TEXT,
+    last_updated_date TEXT,
+    type_layanan TEXT,
+    channel TEXT,
+    group_paket TEXT,
+    amcrew TEXT,
+    status_wo TEXT,
+    status_task TEXT,
+    addon TEXT,
+    sn_nte TEXT,
+    area TEXT,
+    agensi TEXT,
+    kode_sales TEXT,
+    nama_sales TEXT,
+    _source_file TEXT,
+    _batch_id TEXT NOT NULL,
+    _loaded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+COMMENT ON TABLE bronze.ps_desa_raw IS 'Raw DATA PS DESA dari spreadsheet bulanan';
+
 CREATE TABLE IF NOT EXISTS bronze.prospect_raw (
     id             BIGSERIAL PRIMARY KEY,
     nama            TEXT,
@@ -107,6 +184,15 @@ CREATE TABLE IF NOT EXISTS bronze.prospect_raw (
     _loaded_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 COMMENT ON TABLE bronze.prospect_raw IS 'Raw hasil scraping google maps per wilayah, apa adanya';
+
+CREATE TABLE IF NOT EXISTS bronze.sto_raw (
+    id BIGSERIAL PRIMARY KEY,
+    sto TEXT,
+    telda TEXT,
+    _source_file TEXT,
+    _batch_id TEXT NOT NULL,
+    _loaded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 -- ============================================================
 -- SILVER — cleaned, typed, normalized, matched.
@@ -234,3 +320,87 @@ CREATE TABLE IF NOT EXISTS gold.batch_log (
     notes           TEXT
 );
 COMMENT ON TABLE gold.batch_log IS 'Riwayat tiap kali pipeline batch jalan, buat audit & debugging tanpa nyimpen history penuh di gold utama';
+
+-- ============================================================================
+-- BRONZE: MASTER NOTARIS & DATA PS NOTARIS
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS bronze.notaris_raw (
+    notaris_id          BIGSERIAL PRIMARY KEY,
+    source_id           TEXT,
+    tipe                TEXT,
+    nama_bisnis         TEXT,
+    kategori            TEXT,
+    alamat_lengkap      TEXT,
+    jalan               TEXT,
+    kelurahan_desa      TEXT,
+    kecamatan           TEXT,
+    kabupaten_kota      TEXT,
+    provinsi            TEXT,
+    kode_pos            TEXT,
+    latitude            TEXT,
+    longitude           TEXT,
+    telepon             TEXT,
+    rating              TEXT,
+    jumlah_review       TEXT,
+    jam_operasional     TEXT,
+    status_saat_ini     TEXT,
+    google_maps_url     TEXT,
+    odp_name            TEXT,
+    witel               TEXT,
+    witel2              TEXT,
+    datel               TEXT,
+    new_telda           TEXT,
+    sto                 TEXT,
+    distance_km         TEXT,
+    progress            TEXT,
+    fu_by               TEXT,
+    hasil_fu            TEXT,
+    _source_file        TEXT,
+    _batch_id           TEXT,
+    _loaded_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS bronze.ps_notaris_raw (
+    ps_notaris_id       BIGSERIAL PRIMARY KEY,
+    new_telda           TEXT,
+    order_id            TEXT,
+    ex_witel            TEXT,
+    witel               TEXT,
+    datel               TEXT,
+    sto                 TEXT,
+    extern_order_id     TEXT,
+    jenis_psb           TEXT,
+    type_transaksi      TEXT,
+    status_resume       TEXT,
+    status_message      TEXT,
+    kcontact            TEXT,
+    order_date          TEXT,
+    ncli                TEXT,
+    ndem                TEXT,
+    speedy              TEXT,
+    pots                TEXT,
+    customer_name       TEXT,
+    no_hp               TEXT,
+    email               TEXT,
+    install_address     TEXT,
+    customer_address    TEXT,
+    package_name        TEXT,
+    schedule_labor      TEXT,
+    finish_labor        TEXT,
+    last_updated_date   TEXT,
+    type_layanan        TEXT,
+    channel             TEXT,
+    group_paket         TEXT,
+    amcrew              TEXT,
+    status_wo           TEXT,
+    status_task         TEXT,
+    addon               TEXT,
+    sn_nte              TEXT,
+    area                TEXT,
+    agensi              TEXT,
+    kode_sales          TEXT,
+    nama_sales          TEXT,
+    _source_file        TEXT,
+    _batch_id           TEXT,
+    _loaded_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

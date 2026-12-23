@@ -1,15 +1,7 @@
 import html
-
 from datetime import datetime
-
-
-
 import pandas as pd
-
 import streamlit as st
-
-
-
 from utils.api_client import (
 
     api_delete,
@@ -21,13 +13,7 @@ from utils.api_client import (
     show_error,
 
 )
-
-
-
 from utils.auth import current_admin
-
-
-
 from utils.ui import (
 
     inject_css,

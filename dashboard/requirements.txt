@@ -4,3 +4,5 @@ pandas
 python-dotenv
 openpyxl
 xlrd>=2.0.1
+rapidfuzz
+streamlit-cookies-controller

@@ -1,17 +1,8 @@
 import base64
-
 import html
-
 import time
-
 from pathlib import Path
-
-
-
 import streamlit as st
-
-
-
 from utils.api_client import (
 
     api_get,
@@ -19,9 +10,6 @@ from utils.api_client import (
     api_supports,
 
 )
-
-
-
 from utils.auth import (
 
     current_admin,
@@ -158,6 +146,16 @@ NAV_SECTIONS = [
                 "🔌",
 
             ),
+            (
+                "Verifikasi PS DESA",
+                "pages/6_Verifikasi_PS_Desa.py",
+                "📝",
+            ),
+            (
+                "Verifikasi PS Notaris",
+                "pages/7_Verifikasi_PS_Notaris.py",
+                "⚖️",
+            )
 
         ],
 

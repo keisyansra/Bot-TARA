@@ -79,6 +79,8 @@ async def start_command(
     keyboard = [
         [InlineKeyboardButton("📍 Cari ODP Terdekat", callback_data="menu_flow1")],
         [InlineKeyboardButton("🔍 Cari Prospek & Cek ODP", callback_data="menu_flow2")],
+        [InlineKeyboardButton("🏘️ DATA DESA", callback_data="menu_flow3")],
+        [InlineKeyboardButton("⚖️ DATA NOTARIS", callback_data="menu_flow4")],
         [InlineKeyboardButton("❓ Bantuan / Cara Penggunaan", callback_data="menu_help")]
     ]
 

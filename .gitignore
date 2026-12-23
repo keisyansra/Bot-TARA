@@ -1,10 +1,21 @@
+# Environment and credentials
 .env
-.git
+*.env
+dashboard/.streamlit/secrets.toml
 
+# Local database
+bot/tara_users.db
+
+# Python cache
 __pycache__/
 *.pyc
 
+# Virtual environment
 .venv/
 venv/
 
+# Local data
 data/
+
+# Streamlit secrets
+dashboard/.streamlit/secrets.toml
